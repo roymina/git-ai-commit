@@ -2039,6 +2039,302 @@ input::placeholder, textarea::placeholder {
   background: transparent;
 }
 
+/* ==========================================================================
+   Unity Smart Merge Badge, Modal & Conflict Enhancements
+   ========================================================================== */
+
+.unity-badge {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.unity-badge:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+}
+.unity-badge.is-ready {
+  border-color: var(--success-soft-border);
+  background: var(--success-soft-bg);
+  color: var(--success-fg);
+}
+.unity-badge.is-pending {
+  border-color: var(--warn-soft-border);
+  background: var(--warn-soft-bg);
+  color: var(--warn-fg);
+}
+
+.unity-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.unity-dot.dot-ok {
+  background: var(--success);
+}
+.unity-dot.dot-warn {
+  background: var(--warn);
+}
+
+.tag-unity {
+  background: var(--accent-soft-bg);
+  border: 1px solid var(--accent-soft-border);
+  color: var(--accent-soft-fg);
+}
+
+.banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.unity-explain-bar {
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--accent-soft-bg);
+  flex-shrink: 0;
+}
+.unity-explain-detail {
+  padding: 0 12px 10px;
+}
+.unity-semantic-pre {
+  margin: 0;
+  padding: 9px 11px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow: auto;
+}
+
+.unity-modal-card {
+  max-width: 600px;
+  max-height: 86vh;
+  padding: 18px 20px;
+}
+.unity-modal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.unity-modal-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.unity-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.unity-env-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.unity-env-item {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  min-width: 0;
+}
+.unity-env-label {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  margin-bottom: 2px;
+}
+.unity-env-val {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.unity-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.unity-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.unity-checks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.unity-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+.unity-check-icon {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.unity-check-icon.ok {
+  background: var(--success-soft-bg);
+  color: var(--success-fg);
+}
+.unity-check-icon.warn {
+  background: var(--warn-soft-bg);
+  color: var(--warn-fg);
+}
+.unity-check-main {
+  flex: 1;
+  min-width: 0;
+}
+.unity-check-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.unity-check-detail {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+.unity-check-warn {
+  font-size: 11.5px;
+  color: var(--warn-fg);
+  margin-top: 2px;
+}
+
+.unity-action-card {
+  background: var(--bg-canvas);
+  border: 1px solid var(--accent-soft-border);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.unity-action-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.unity-action-card p,
+.unity-guide-callout p,
+.unity-step-card p {
+  margin: 0;
+}
+.unity-action-card code,
+.unity-step-card code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 4px;
+  background: var(--bg-subtle);
+  border-radius: 4px;
+}
+
+.unity-setup-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.unity-guide-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.unity-guide-callout {
+  background: var(--accent-soft-bg);
+  border: 1px solid var(--accent-soft-border);
+  border-radius: var(--radius-md);
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.unity-step-card {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.unity-step-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.code-copy-box {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+.code-copy-box pre {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.unity-guide-note {
+  padding: 9px 11px;
+  background: var(--warn-soft-bg);
+  border: 1px solid var(--warn-soft-border);
+  border-radius: var(--radius-sm);
+  color: var(--warn-fg);
+  line-height: 1.5;
+}
+
 /* Responsive & Reduced Motion */
 @media (max-width: 1024px) {
   .commit-split {

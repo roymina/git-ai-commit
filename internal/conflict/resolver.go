@@ -11,6 +11,7 @@ import (
 
 	"git-ai-commit/internal/gitutil"
 	"git-ai-commit/internal/llm"
+	"git-ai-commit/internal/unity"
 )
 
 // ResolveOptions 控制单次大模型冲突解决的参数。
@@ -105,6 +106,20 @@ func LoadAllConflicts(repo *gitutil.Repo) ([]ConflictFile, gitutil.ConflictConte
 		files = append(files, cf)
 	}
 	return files, meta, nil
+}
+
+// AnnotateUnityAssets 为处于 Unity 工程内的冲突文件标注资产类型元数据。
+func AnnotateUnityAssets(files []ConflictFile, st unity.Status) {
+	if !st.IsUnityProject {
+		return
+	}
+	for i := range files {
+		if ok, kind, label := unity.ClassifyAsset(files[i].Path, st.ProjectRelPath); ok {
+			files[i].IsUnityAsset = true
+			files[i].UnityAssetKind = kind
+			files[i].UnityAssetLabel = label
+		}
+	}
 }
 
 // ResolveFileWithAI 调用大模型解决单个文本冲突文件；自动在整文件模式与逐 Hunk 精准模式之间切换。

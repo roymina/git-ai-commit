@@ -19,6 +19,8 @@
     configLoaded: false,
     defaultCommitLang: "zh",
     defaultCommitOneLine: false,
+    unityStatus: null,
+    unitySetupResult: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -275,7 +277,10 @@
     const btn = $("refresh-btn");
     btn.classList.add("is-spinning");
     try {
-      const sum = await api("/api/repo/status");
+      const [sum] = await Promise.all([
+        api("/api/repo/status"),
+        loadUnityStatus(!isInitial),
+      ]);
       applySummary(sum, isInitial);
       if (sum.is_repo && !$("branch-popover").classList.contains("hidden")) {
         loadBranches();
@@ -284,6 +289,223 @@
       toast("刷新状态失败: " + err.message, "error");
     } finally {
       btn.classList.remove("is-spinning");
+    }
+  }
+
+  // ---------------- Unity 工程探测、徽标与配置弹窗 ----------------
+  async function loadUnityStatus(forceRefresh = false) {
+    try {
+      const q = forceRefresh ? "?refresh=1" : "";
+      const st = await api(`/api/unity/status${q}`);
+      state.unityStatus = st;
+      renderUnityUI();
+      if (state.view === "resolve" && state.conflicts.length > 0) {
+        renderConflictWorkspace();
+      }
+      return st;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function isUnityReady() {
+    return !!(state.unityStatus && state.unityStatus.is_unity_project && state.unityStatus.ready);
+  }
+
+  function renderUnityUI() {
+    const st = state.unityStatus;
+    const badge = $("unity-badge-btn");
+    if (!st || !st.is_unity_project) {
+      badge.classList.add("hidden");
+    } else {
+      badge.classList.remove("hidden");
+      const label = st.editor_short_version ? `Unity ${st.editor_short_version}` : "Unity";
+      $("unity-badge-text").textContent = label;
+      const dot = $("unity-badge-dot");
+      if (st.ready) {
+        badge.className = "unity-badge is-ready";
+        dot.className = "unity-dot dot-ok";
+        badge.title = "Unity 智能合并 (UnityYAMLMerge) 已就绪，点击查看详情";
+      } else {
+        badge.className = "unity-badge is-pending";
+        dot.className = "unity-dot dot-warn";
+        badge.title = "检测到 Unity 工程，智能合并尚未配置，点击前往设置";
+      }
+    }
+
+    renderUnitySettingsCard();
+    if (!$("unity-modal-backdrop").classList.contains("hidden")) {
+      renderUnityModal();
+    }
+  }
+
+  function renderUnitySettingsCard() {
+    const st = state.unityStatus;
+    const pill = $("settings-unity-pill");
+    const desc = $("settings-unity-desc");
+    const detail = $("settings-unity-detail");
+    const openBtn = $("btn-settings-unity-open");
+    if (!pill) return;
+
+    if (!st || !st.is_unity_project) {
+      pill.textContent = "非 Unity 仓库";
+      pill.className = "micro-tag";
+      desc.textContent = "当前仓库未检测到 Unity 工程（需要包含 Assets 与 ProjectSettings 目录）。";
+      detail.classList.add("hidden");
+      openBtn.classList.add("hidden");
+      return;
+    }
+
+    openBtn.classList.remove("hidden");
+    if (st.ready) {
+      pill.textContent = "已就绪";
+      pill.className = "micro-tag tag-success";
+      desc.textContent = "当前 Unity 工程已配置好 UnityYAMLMerge，解决场景与预制件冲突时将自动优先走智能合并流程。";
+    } else {
+      pill.textContent = "待配置";
+      pill.className = "micro-tag tag-warn";
+      desc.textContent = st.cli_installed
+        ? "检测到 Unity CLI，点击下方按钮即可一键完成仓库局部 Smart Merge 与 ProjectSettings 配置。"
+        : "未检测到 Unity CLI，点击下方按钮查看分步配置引导（已自动预填探测到的本地工具路径）。";
+    }
+
+    const lines = [
+      `工程目录: ${st.project_rel_path || "."}`,
+      `Unity 版本: ${st.editor_version || "未知"}`,
+      `Unity CLI: ${st.cli_installed ? `已启用 (${st.cli_version || "ok"})` : "未安装"}`,
+      `UnityYAMLMerge: ${st.yaml_merge_path || "未定位"}`,
+    ];
+    detail.textContent = lines.join("\n");
+    detail.classList.remove("hidden");
+  }
+
+  function openUnityModal() {
+    closeAllPopovers();
+    renderUnityModal();
+    $("unity-modal-backdrop").classList.remove("hidden");
+  }
+
+  function closeUnityModal() {
+    $("unity-modal-backdrop").classList.add("hidden");
+  }
+
+  function renderUnityModal() {
+    const st = state.unityStatus;
+    if (!st || !st.is_unity_project) {
+      closeUnityModal();
+      return;
+    }
+
+    const pill = $("unity-modal-status-pill");
+    if (st.ready) {
+      pill.textContent = "已就绪";
+      pill.className = "micro-tag tag-success";
+    } else {
+      pill.textContent = "待配置";
+      pill.className = "micro-tag tag-warn";
+    }
+
+    const envItems = [
+      { label: "Unity 工程位置", val: st.project_rel_path === "." ? "仓库根目录 (.)" : st.project_rel_path, title: st.project_root || "" },
+      { label: "项目 Unity 版本", val: st.editor_version || "未检测到", title: st.editor_version || "" },
+      {
+        label: "Unity CLI 状态",
+        val: st.cli_installed ? `已启用 (${st.cli_version || "ok"})` : "未安装",
+        title: st.cli_path || "未在 PATH 找到 unity",
+      },
+      {
+        label: "UnityYAMLMerge 工具",
+        val: st.yaml_merge_path ? (st.matched_editor_version ? `已定位 (${st.matched_editor_version})` : "已定位") : "未找到",
+        title: st.yaml_merge_path || "未在本机找到 UnityYAMLMerge",
+      },
+    ];
+    $("unity-env-grid").innerHTML = envItems.map((it) => `
+      <div class="unity-env-item" title="${escapeHtml(it.title)}">
+        <div class="unity-env-label">${escapeHtml(it.label)}</div>
+        <div class="unity-env-val mono">${escapeHtml(it.val)}</div>
+      </div>
+    `).join("");
+
+    const checks = st.checks || [];
+    $("unity-checks-list").innerHTML = checks.map((c) => `
+      <div class="unity-check-row">
+        <span class="unity-check-icon ${c.ok ? "ok" : "warn"}">${c.ok ? "✓" : "!"}</span>
+        <div class="unity-check-main">
+          <div class="unity-check-label">${escapeHtml(c.label)}</div>
+          <div class="unity-check-detail">${escapeHtml(c.detail)}</div>
+          ${c.warning ? `<div class="unity-check-warn">${escapeHtml(c.warning)}</div>` : ""}
+        </div>
+      </div>
+    `).join("");
+
+    const cliBox = $("unity-cli-setup-box");
+    const guideBox = $("unity-manual-guide-box");
+    if (st.cli_installed) {
+      cliBox.classList.remove("hidden");
+      guideBox.classList.add("hidden");
+      $("unity-cli-ver-tag").textContent = st.cli_version ? `unity ${st.cli_version}` : "unity CLI";
+      const btnLabel = $("btn-unity-oneclick-setup").querySelector(".btn-label");
+      if (btnLabel) {
+        btnLabel.textContent = st.ready ? "重新校验并同步配置" : "一键配置 Unity 智能合并";
+      }
+      renderUnitySetupSteps();
+    } else {
+      cliBox.classList.add("hidden");
+      guideBox.classList.remove("hidden");
+      const g = st.manual_guide || {};
+      $("unity-guide-cli-cmd").textContent = g.install_cli_command || "irm https://unity.com/install.ps1 | iex";
+      $("unity-guide-gitattr").textContent = g.gitattributes_text || "*.unity text merge=unityyamlmerge\n*.prefab text merge=unityyamlmerge";
+      $("unity-guide-gitcfg").textContent = g.git_config_text || "";
+      $("unity-guide-note").textContent = g.note || "";
+    }
+  }
+
+  function renderUnitySetupSteps() {
+    const box = $("unity-setup-steps");
+    const res = state.unitySetupResult;
+    if (!res || !res.steps || !res.steps.length) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML = res.steps.map((s) => `
+      <div class="unity-check-row">
+        <span class="unity-check-icon ${s.ok ? "ok" : "warn"}">${s.ok ? "✓" : "!"}</span>
+        <div class="unity-check-main">
+          <div class="unity-check-label">${escapeHtml(s.name)}</div>
+          <div class="unity-check-detail">${escapeHtml(s.detail)}</div>
+          ${s.warning ? `<div class="unity-check-warn">${escapeHtml(s.warning)}</div>` : ""}
+        </div>
+      </div>
+    `).join("");
+  }
+
+  async function handleUnityOneClickSetup() {
+    const btn = $("btn-unity-oneclick-setup");
+    setBusy(btn, true, "正在配置...");
+    try {
+      const fixPS = $("unity-fix-ps-checkbox").checked;
+      const res = await api("/api/unity/setup", {
+        method: "POST",
+        body: { fix_project_settings: fixPS },
+      });
+      state.unitySetupResult = res;
+      if (res.status) {
+        state.unityStatus = res.status;
+      }
+      renderUnityUI();
+      renderUnityModal();
+      if (res.ok) {
+        toast("Unity 智能合并配置完成，已就绪！", "success", 4200);
+      } else {
+        toast("已完成部分配置，请查看体检清单中的提示项", "warn", 5000);
+      }
+      await refreshStatus();
+    } catch (err) {
+      toast("Unity 一键配置失败: " + err.message, "error", 5500);
+    } finally {
+      setBusy(btn, false);
     }
   }
 
@@ -1183,6 +1405,10 @@
       const data = await api("/api/conflicts");
       state.conflicts = data.files || [];
       state.conflictMeta = data.meta || { operation: "none" };
+      if (data.unity) {
+        state.unityStatus = data.unity;
+        renderUnityUI();
+      }
       renderConflictWorkspace();
     } catch (err) {
       toast("加载冲突列表失败: " + err.message, "error");
@@ -1213,6 +1439,35 @@
 
     $("btn-conflict-abort").classList.toggle("hidden", !inOp);
     $("btn-ai-resolve-all").classList.toggle("hidden", files.length === 0);
+
+    const unityFiles = files.filter((f) => f.is_unity_asset && !f.is_binary && !(f.is_delete_mod && !(f.hunks || []).length));
+    const unityReady = isUnityReady();
+    const unityBanner = $("unity-conflict-banner");
+    if (unityFiles.length > 0 && state.unityStatus && state.unityStatus.is_unity_project) {
+      unityBanner.classList.remove("hidden");
+      if (unityReady) {
+        unityBanner.className = "banner banner-success";
+        $("unity-conflict-banner-title").textContent = `检测到 ${unityFiles.length} 个 Unity 资产冲突（已自动启用 UnityYAMLMerge 流程）`;
+        $("unity-conflict-banner-desc").textContent = "点击「Unity 智能合并」或「智能批量解决」将优先使用 UnityYAMLMerge 语义合并，无冲突资产将自动应用并暂存。";
+        $("btn-unity-banner-setup").classList.add("hidden");
+        $("btn-unity-resolve-all").classList.remove("hidden");
+      } else {
+        unityBanner.className = "banner banner-warn";
+        $("unity-conflict-banner-title").textContent = `检测到 ${unityFiles.length} 个 Unity 资产冲突，但 UnityYAMLMerge 尚未配置就绪`;
+        $("unity-conflict-banner-desc").textContent = "直接按文本合并场景/预制件容易破坏对象引用，建议先配置 Unity 智能合并后再解决资产冲突。";
+        $("btn-unity-banner-setup").classList.remove("hidden");
+        $("btn-unity-resolve-all").classList.add("hidden");
+      }
+    } else {
+      unityBanner.classList.add("hidden");
+    }
+
+    const resolveAllLabel = $("btn-ai-resolve-all").querySelector(".btn-label");
+    if (resolveAllLabel && !$("btn-ai-resolve-all").disabled) {
+      const nextText = (unityReady && unityFiles.length > 0) ? "智能批量解决" : "AI 批量解决";
+      resolveAllLabel.textContent = nextText;
+      resolveAllLabel.dataset.origText = nextText;
+    }
 
     if (files.length === 0 && inOp) {
       $("resolve-progress-text").textContent = "所有冲突已解决，等待完成收尾";
@@ -1256,8 +1511,12 @@
       const draft = state.conflictDrafts[f.path];
       const item = document.createElement("div");
       item.className = "file-item" + (f.path === state.activeConflictPath ? " selected" : "");
-      const tagText = draft ? "已生成" : (f.is_binary ? "BIN" : (f.is_delete_mod ? f.status_code : `${(f.hunks || []).length}处`));
-      const tagCls = draft ? "micro-tag tag-accent" : "micro-tag";
+      let tagText = draft ? (draft.hasConflicts ? "待确认" : "已生成") : (f.is_binary ? "BIN" : (f.is_delete_mod ? f.status_code : `${(f.hunks || []).length}处`));
+      let tagCls = draft ? (draft.hasConflicts ? "micro-tag tag-warn" : "micro-tag tag-accent") : "micro-tag";
+      if (!draft && f.is_unity_asset && !f.is_binary) {
+        tagText = f.unity_asset_kind === "scene" ? "Scene" : (f.unity_asset_kind === "prefab" ? "Prefab" : "Unity");
+        tagCls = "micro-tag tag-unity";
+      }
       item.innerHTML = `
         <span class="status-letter st-U">${escapeHtml(f.status_code)}</span>
         <span class="file-item-name" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
@@ -1282,15 +1541,34 @@
     if (!f) return;
 
     $("active-conflict-path").textContent = f.path;
+    const unityTag = $("active-unity-tag");
+    if (f.is_unity_asset) {
+      unityTag.textContent = f.unity_asset_label || "Unity 资产";
+      unityTag.classList.remove("hidden");
+    } else {
+      unityTag.classList.add("hidden");
+    }
     const hunkCount = (f.hunks || []).length;
     $("active-conflict-meta").textContent = f.is_binary
       ? "二进制冲突"
       : (f.is_delete_mod ? `删除/修改 (${f.status_code})` : `${hunkCount} 处冲突 · ${f.eol === "\r\n" ? "CRLF" : "LF"}`);
 
     const isSpecial = f.is_binary || (f.is_delete_mod && hunkCount === 0);
+    const useUnityPrimary = !isSpecial && f.is_unity_asset && isUnityReady();
     $("special-conflict-card").classList.toggle("hidden", !isSpecial);
     $("text-conflict-area").classList.toggle("hidden", isSpecial);
-    $("btn-ai-resolve-one").disabled = isSpecial;
+    $("btn-unity-resolve-one").classList.toggle("hidden", !useUnityPrimary);
+    $("btn-unity-resolve-one").disabled = !useUnityPrimary;
+
+    const aiBtn = $("btn-ai-resolve-one");
+    aiBtn.disabled = isSpecial;
+    aiBtn.className = useUnityPrimary ? "btn btn-secondary btn-sm" : "btn btn-accent-soft btn-sm";
+    const aiLabel = aiBtn.querySelector(".btn-label");
+    if (aiLabel) {
+      const nextText = useUnityPrimary ? "AI 辅助" : "AI 解决";
+      aiLabel.textContent = nextText;
+      aiLabel.dataset.origText = nextText;
+    }
     $("btn-apply-conflict").disabled = isSpecial;
 
     if (isSpecial) {
@@ -1298,7 +1576,9 @@
         ? `二进制文件冲突：${f.path}`
         : `删除/修改冲突 (${f.status_code})：${f.path}`;
       $("special-conflict-desc").textContent = f.is_binary
-        ? "二进制文件无法进行文本合并，请选择保留本地或传入版本。"
+        ? (f.is_unity_asset
+          ? "该 Unity 资产当前为二进制序列化格式，无法使用 UnityYAMLMerge 或文本合并，请选择保留本地或传入版本。"
+          : "二进制文件无法进行文本合并，请选择保留本地或传入版本。")
         : "一侧修改了文件而另一侧删除了文件，请确认保留哪一侧或直接删除。";
       return;
     }
@@ -1309,6 +1589,25 @@
     $("threeway-theirs").textContent = f.theirs_text || "(无传入版本)";
 
     const draft = state.conflictDrafts[f.path];
+    const unityExplainBox = $("unity-explain-box");
+    if (draft && (draft.unityNote || draft.semanticExplain)) {
+      unityExplainBox.classList.remove("hidden");
+      $("unity-explain-summary").textContent = draft.unityNote || "UnityYAMLMerge 已分析冲突，请查看对象级差异说明";
+      const semEl = $("unity-semantic-text");
+      if (draft.semanticExplain) {
+        semEl.textContent = draft.semanticExplain;
+        semEl.classList.remove("hidden");
+        $("unity-explain-detail").classList.remove("hidden");
+        $("btn-unity-explain-toggle").setAttribute("aria-expanded", "true");
+      } else {
+        semEl.classList.add("hidden");
+        $("unity-explain-detail").classList.add("hidden");
+        $("btn-unity-explain-toggle").setAttribute("aria-expanded", "false");
+      }
+    } else {
+      unityExplainBox.classList.add("hidden");
+    }
+
     if (draft && draft.explanation) {
       $("conflict-resolved-editor").value = draft.content;
       $("ai-explain-box").classList.remove("hidden");
@@ -1403,6 +1702,7 @@
         feedback,
         previous_content: feedback ? ($("conflict-resolved-editor").value || draft.content || "") : "",
         previous_explain: feedback ? (draft.explanation || "") : "",
+        unity_explain: draft.semanticExplain || "",
       },
     });
     const modeTag = res.mode === "per-hunk" ? "逐块模式" : "整文件模式";
@@ -1413,8 +1713,85 @@
       warning: res.warning || "",
       stats: `${modeTag}${tokTag}`,
       diff: res.diff || [],
+      unityNote: draft.unityNote || "",
+      semanticExplain: draft.semanticExplain || "",
+      hasConflicts: false,
     };
     return true;
+  }
+
+  async function handleUnityResolveOne() {
+    const f = getActiveConflictFile();
+    if (!f) return;
+    const btn = $("btn-unity-resolve-one");
+    setBusy(btn, true, "合并中...");
+    try {
+      const res = await api("/api/unity/resolve", {
+        method: "POST",
+        body: { path: f.path, auto_apply: true },
+      });
+      if (res.auto_applied) {
+        delete state.conflictDrafts[f.path];
+        toast(`UnityYAMLMerge 已干净合并并自动暂存：${f.path}`, "success", 4200);
+        if (res.summary) applySummary(res.summary);
+        await loadConflicts();
+        return;
+      }
+      state.conflictDrafts[f.path] = {
+        content: res.resolved_content != null ? res.resolved_content : (f.raw_content || ""),
+        explanation: "",
+        unityNote: res.explanation || "存在无法自动合并的同属性语义冲突",
+        semanticExplain: res.semantic_explain || "",
+        warning: res.warning || "",
+        stats: "UnityYAMLMerge · 需确认",
+        diff: res.diff || [],
+        hasConflicts: !!res.has_conflicts,
+      };
+      renderConflictWorkspace();
+      toast("UnityYAMLMerge 检测到同属性真冲突，可查看对象级说明后使用「AI 辅助」或选择 Ours / Theirs", "warn", 5200);
+    } catch (err) {
+      toast("Unity 智能合并失败: " + err.message, "error", 5500);
+    } finally {
+      setBusy(btn, false);
+    }
+  }
+
+  async function handleUnityResolveAll() {
+    const btn = $("btn-unity-resolve-all");
+    setBusy(btn, true, "智能合并中...");
+    try {
+      const res = await api("/api/unity/resolve-all", {
+        method: "POST",
+        body: { auto_apply: true },
+      });
+      for (const it of (res.items || [])) {
+        if (it.auto_applied) {
+          delete state.conflictDrafts[it.path];
+        } else if (it.has_conflicts) {
+          state.conflictDrafts[it.path] = {
+            content: it.resolved_content || "",
+            explanation: "",
+            unityNote: it.explanation || "存在无法自动合并的同属性语义冲突",
+            semanticExplain: it.semantic_explain || "",
+            warning: it.warning || "",
+            stats: "UnityYAMLMerge · 需确认",
+            diff: it.diff || [],
+            hasConflicts: true,
+          };
+        }
+      }
+      if (res.summary) applySummary(res.summary);
+      await loadConflicts();
+      const parts = [];
+      if (res.applied_count > 0) parts.push(`已自动解决并暂存 ${res.applied_count} 个`);
+      if (res.conflict_count > 0) parts.push(`${res.conflict_count} 个存在同属性真冲突待确认`);
+      if (res.error_count > 0) parts.push(`${res.error_count} 个失败`);
+      toast(`UnityYAMLMerge 完成：${parts.join("，") || "无待处理 Unity 资产"}`, res.conflict_count > 0 || res.error_count > 0 ? "warn" : "success", 5000);
+    } catch (err) {
+      toast("Unity 批量合并失败: " + err.message, "error", 5500);
+    } finally {
+      setBusy(btn, false);
+    }
   }
 
   async function handleResolveOne(feedback = "") {
@@ -1437,25 +1814,71 @@
   async function handleResolveAll() {
     const targets = state.conflicts.filter((f) => !f.is_binary && !(f.is_delete_mod && !(f.hunks || []).length));
     if (!targets.length) {
-      toast("没有可自动处理的文本冲突文件", "warn");
+      toast("没有可自动处理的冲突文件", "warn");
       return;
     }
+
+    const unityReady = isUnityReady();
+    const unityTargets = unityReady ? targets.filter((f) => f.is_unity_asset) : [];
+    const aiTargets = unityReady ? targets.filter((f) => !f.is_unity_asset) : targets;
+
     const btn = $("btn-ai-resolve-all");
     const labelEl = btn.querySelector(".btn-label");
-    setBusy(btn, true, `处理中 0/${targets.length}`);
-    let okCount = 0;
+    setBusy(btn, true, "处理中...");
+    let unityApplied = 0;
+    let unityRemained = 0;
+    let aiOk = 0;
+
     try {
-      for (let i = 0; i < targets.length; i++) {
-        if (labelEl) labelEl.textContent = `处理中 ${i + 1}/${targets.length}`;
+      if (unityTargets.length > 0) {
+        if (labelEl) labelEl.textContent = `Unity 合并 (${unityTargets.length})`;
+        const ures = await api("/api/unity/resolve-all", {
+          method: "POST",
+          body: { auto_apply: true },
+        });
+        unityApplied = ures.applied_count || 0;
+        unityRemained = ures.conflict_count || 0;
+        for (const it of (ures.items || [])) {
+          if (it.auto_applied) {
+            delete state.conflictDrafts[it.path];
+          } else if (it.has_conflicts) {
+            state.conflictDrafts[it.path] = {
+              content: it.resolved_content || "",
+              explanation: "",
+              unityNote: it.explanation || "存在无法自动合并的同属性语义冲突",
+              semanticExplain: it.semantic_explain || "",
+              warning: it.warning || "",
+              stats: "UnityYAMLMerge · 需确认",
+              diff: it.diff || [],
+              hasConflicts: true,
+            };
+          }
+        }
+        if (ures.summary) applySummary(ures.summary);
+      }
+
+      for (let i = 0; i < aiTargets.length; i++) {
+        if (labelEl) labelEl.textContent = `AI 处理 ${i + 1}/${aiTargets.length}`;
         try {
-          await resolveConflictWithAI(targets[i], "");
-          okCount++;
+          await resolveConflictWithAI(aiTargets[i], "");
+          aiOk++;
         } catch (err) {
-          toast(`${targets[i].path} 失败: ${err.message}`, "error");
+          toast(`${aiTargets[i].path} 失败: ${err.message}`, "error");
         }
       }
-      renderConflictWorkspace();
-      toast(`已为 ${okCount}/${targets.length} 个文件生成方案`, "success", 4200);
+
+      await loadConflicts();
+      const summaryParts = [];
+      if (unityTargets.length > 0) {
+        summaryParts.push(`Unity 智能合并自动应用 ${unityApplied}/${unityTargets.length}`);
+        if (unityRemained > 0) summaryParts.push(`${unityRemained} 个 Unity 真冲突待确认`);
+      }
+      if (aiTargets.length > 0) {
+        summaryParts.push(`AI 生成 ${aiOk}/${aiTargets.length} 个代码方案`);
+      }
+      toast(summaryParts.join("；") || "处理完成", unityRemained > 0 ? "warn" : "success", 4800);
+    } catch (err) {
+      toast("批量解决失败: " + err.message, "error", 5000);
     } finally {
       setBusy(btn, false);
     }
@@ -1704,12 +2127,60 @@
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        if (!$("app-modal-backdrop").classList.contains("hidden")) {
+        if (!$("unity-modal-backdrop").classList.contains("hidden")) {
+          closeUnityModal();
+        } else if (!$("app-modal-backdrop").classList.contains("hidden")) {
           closeModal(false);
         } else {
           closeAllPopovers();
         }
       }
+    });
+
+    // Unity 徽标、配置弹窗与复制按钮事件
+    $("unity-badge-btn").addEventListener("click", openUnityModal);
+    $("unity-modal-close-btn").addEventListener("click", closeUnityModal);
+    $("unity-modal-done-btn").addEventListener("click", closeUnityModal);
+    $("unity-modal-backdrop").addEventListener("click", (e) => {
+      if (e.target === $("unity-modal-backdrop")) closeUnityModal();
+    });
+    $("btn-unity-modal-refresh").addEventListener("click", async () => {
+      const btn = $("btn-unity-modal-refresh");
+      btn.classList.add("is-spinning");
+      try {
+        await loadUnityStatus(true);
+        toast("已刷新 Unity 探测状态", "info", 2200);
+      } finally {
+        btn.classList.remove("is-spinning");
+      }
+    });
+    $("btn-unity-oneclick-setup").addEventListener("click", handleUnityOneClickSetup);
+    $("btn-unity-banner-setup").addEventListener("click", openUnityModal);
+    $("btn-unity-resolve-all").addEventListener("click", handleUnityResolveAll);
+    $("btn-unity-resolve-one").addEventListener("click", handleUnityResolveOne);
+    $("btn-settings-unity-open").addEventListener("click", openUnityModal);
+    $("btn-settings-unity-refresh").addEventListener("click", async () => {
+      await loadUnityStatus(true);
+      toast("已重新探测 Unity 工程状态", "info", 2200);
+    });
+    $("btn-unity-explain-toggle").addEventListener("click", () => {
+      const detail = $("unity-explain-detail");
+      const open = detail.classList.contains("hidden");
+      detail.classList.toggle("hidden", !open);
+      $("btn-unity-explain-toggle").setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.querySelectorAll(".unity-copy-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetId = btn.dataset.copyTarget;
+        const el = targetId ? $(targetId) : null;
+        const text = el ? el.textContent : "";
+        if (!text) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text)
+            .then(() => toast("已复制到剪贴板", "success", 2000))
+            .catch(() => toast("复制失败，请手动选中复制", "warn"));
+        }
+      });
     });
 
     // 自定义 Modal 事件

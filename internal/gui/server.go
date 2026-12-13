@@ -21,6 +21,7 @@ import (
 	"git-ai-commit/internal/gitutil"
 	"git-ai-commit/internal/llm"
 	"git-ai-commit/internal/shellmenu"
+	"git-ai-commit/internal/unity"
 )
 
 // Options 配置 GUI 服务的目标目录、默认页签与元信息。
@@ -61,6 +62,10 @@ type Server struct {
 
 	backupMu sync.Mutex
 	backups  map[string]backupSnapshot
+
+	unityMu     sync.Mutex
+	unityStatus unity.Status
+	unityLoaded bool
 }
 
 // NewServer 初始化 GUI 本地服务（尚未绑定端口，测试可直接通过 Handler() 调用）。
@@ -244,6 +249,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/menu/status", s.withAuth(s.handleMenuStatus))
 	s.mux.HandleFunc("/api/menu/install", s.withAuth(s.handleMenuInstall))
 	s.mux.HandleFunc("/api/menu/uninstall", s.withAuth(s.handleMenuUninstall))
+
+	// Unity 工程探测、一键配置与 UnityYAMLMerge 智能冲突解决
+	s.mux.HandleFunc("/api/unity/status", s.withAuth(s.handleUnityStatus))
+	s.mux.HandleFunc("/api/unity/setup", s.withAuth(s.handleUnitySetup))
+	s.mux.HandleFunc("/api/unity/resolve", s.withAuth(s.handleUnityResolve))
+	s.mux.HandleFunc("/api/unity/resolve-all", s.withAuth(s.handleUnityResolveAll))
+	s.mux.HandleFunc("/api/unity/explain", s.withAuth(s.handleUnityExplain))
 }
 
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -781,6 +793,8 @@ func (s *Server) handleConflictsList(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	unitySt := s.getUnityStatus(r.Context(), false)
+	conflict.AnnotateUnityAssets(files, unitySt)
 	// 首次加载时记录原始冲突备份，便于用户随时恢复
 	for _, f := range files {
 		s.ensureBackup(f.Path, f.EOL)
@@ -788,6 +802,7 @@ func (s *Server) handleConflictsList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"meta":  meta,
 		"files": files,
+		"unity": unitySt,
 	})
 }
 
@@ -797,6 +812,7 @@ func (s *Server) handleConflictResolve(w http.ResponseWriter, r *http.Request) {
 		Feedback        string `json:"feedback"`
 		PreviousContent string `json:"previous_content"`
 		PreviousExplain string `json:"previous_explain"`
+		UnityExplain    string `json:"unity_explain"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -820,10 +836,28 @@ func (s *Server) handleConflictResolve(w http.ResponseWriter, r *http.Request) {
 	}
 	s.ensureBackup(cf.Path, cf.EOL)
 
+	extraPrompt := cfg.ExtraPrompt
+	unitySt := s.getUnityStatus(r.Context(), false)
+	if unitySt.IsUnityProject {
+		if ok, _, label := unity.ClassifyAsset(cf.Path, unitySt.ProjectRelPath); ok {
+			var sb strings.Builder
+			if strings.TrimSpace(extraPrompt) != "" {
+				sb.WriteString(strings.TrimSpace(extraPrompt))
+				sb.WriteString("\n\n")
+			}
+			sb.WriteString(fmt.Sprintf("注意：当前文件是 %s（Unity YAML 序列化格式）。请严格保持 YAML 缩进、--- !u! 对象头、fileID 与 guid 引用完整无损坏，不要擅自改动无关节点的 fileID。", label))
+			if strings.TrimSpace(req.UnityExplain) != "" {
+				sb.WriteString("\n\n以下是 Unity CLI 解析出的对象/组件级语义差异说明，请以此为准进行合并：\n")
+				sb.WriteString(strings.TrimSpace(req.UnityExplain))
+			}
+			extraPrompt = sb.String()
+		}
+	}
+
 	client := llm.NewClient(cfg.BaseURL, cfg.APIKey, cfg.Model, cfg.Temperature, cfg.TimeoutSec)
 	outcome, err := conflict.ResolveFileWithAI(r.Context(), client, cf, meta, conflict.ResolveOptions{
 		Language:         cfg.Language,
-		ExtraPrompt:      cfg.ExtraPrompt,
+		ExtraPrompt:      extraPrompt,
 		MaxFullFileRunes: cfg.MaxDiffChars,
 		Feedback:         req.Feedback,
 		PreviousContent:  req.PreviousContent,
@@ -1119,6 +1153,275 @@ func (s *Server) handleMenuUninstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, shellmenu.Status())
+}
+
+func (s *Server) getUnityStatus(ctx context.Context, forceRefresh bool) unity.Status {
+	s.unityMu.Lock()
+	if !forceRefresh && s.unityLoaded {
+		st := s.unityStatus
+		s.unityMu.Unlock()
+		return st
+	}
+	s.unityMu.Unlock()
+
+	st := unity.Detect(ctx, s.repo)
+	s.unityMu.Lock()
+	s.unityStatus = st
+	s.unityLoaded = true
+	s.unityMu.Unlock()
+	return st
+}
+
+func (s *Server) setUnityStatus(st unity.Status) {
+	s.unityMu.Lock()
+	s.unityStatus = st
+	s.unityLoaded = true
+	s.unityMu.Unlock()
+}
+
+func (s *Server) handleUnityStatus(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+	st := s.getUnityStatus(r.Context(), force)
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleUnitySetup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
+		return
+	}
+	var req struct {
+		FixProjectSettings *bool `json:"fix_project_settings"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	fixPS := true
+	if req.FixProjectSettings != nil {
+		fixPS = *req.FixProjectSettings
+	}
+	res, err := unity.SetupWithCLI(r.Context(), s.repo, unity.SetupOptions{
+		FixProjectSettings: fixPS,
+	})
+	if err != nil {
+		if res.Status.IsUnityProject {
+			s.setUnityStatus(res.Status)
+		}
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.setUnityStatus(res.Status)
+	writeJSON(w, http.StatusOK, res)
+}
+
+type unityResolveAPIItem struct {
+	Path            string              `json:"path"`
+	AssetKind       string              `json:"asset_kind,omitempty"`
+	AssetLabel      string              `json:"asset_label,omitempty"`
+	Mode            string              `json:"mode"`
+	Clean           bool                `json:"clean"`
+	HasConflicts    bool                `json:"has_conflicts"`
+	AutoApplied     bool                `json:"auto_applied"`
+	ExitCode        int                 `json:"exit_code"`
+	ResolvedContent string              `json:"resolved_content,omitempty"`
+	Explanation     string              `json:"explanation,omitempty"`
+	SemanticExplain string              `json:"semantic_explain,omitempty"`
+	Warning         string              `json:"warning,omitempty"`
+	Error           string              `json:"error,omitempty"`
+	Diff            []conflict.DiffLine `json:"diff,omitempty"`
+}
+
+func (s *Server) handleUnityResolve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
+		return
+	}
+	var req struct {
+		Path      string `json:"path"`
+		AutoApply *bool  `json:"auto_apply"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	autoApply := true
+	if req.AutoApply != nil {
+		autoApply = *req.AutoApply
+	}
+
+	cf, _, err := s.findConflictFile(req.Path)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st := s.getUnityStatus(r.Context(), false)
+	if !st.IsUnityProject || !st.Ready {
+		st = s.getUnityStatus(r.Context(), true)
+	}
+	if !st.IsUnityProject {
+		writeJSONError(w, http.StatusBadRequest, "当前仓库未检测到 Unity 工程")
+		return
+	}
+	if !st.Ready {
+		writeJSONError(w, http.StatusBadRequest, "Unity 智能合并尚未配置就绪，请先点击顶栏 Unity 徽标完成配置")
+		return
+	}
+
+	s.ensureBackup(cf.Path, cf.EOL)
+	mres, err := unity.ResolveAsset(r.Context(), s.repo, st, cf.Path)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	item := unityResolveAPIItem{
+		Path:            mres.Path,
+		AssetKind:       mres.AssetKind,
+		AssetLabel:      mres.AssetLabel,
+		Mode:            "unity-yaml-merge",
+		Clean:           mres.Clean,
+		HasConflicts:    mres.HasConflicts,
+		ExitCode:        mres.ExitCode,
+		ResolvedContent: mres.MergedContent,
+		Explanation:     mres.Explanation,
+		SemanticExplain: mres.SemanticExplain,
+		Warning:         mres.Warning,
+		Diff:            conflict.ComputeLineDiff(cf.RawContent, mres.MergedContent, 3),
+	}
+
+	if mres.Clean && autoApply {
+		if werr := conflict.WriteAndStageResolved(s.repo, cf.Path, mres.MergedContent, cf.EOL, cf.TrailingNL, true); werr != nil {
+			writeJSONError(w, http.StatusBadRequest, werr.Error())
+			return
+		}
+		item.AutoApplied = true
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"item":             item,
+		"path":             item.Path,
+		"asset_kind":       item.AssetKind,
+		"asset_label":      item.AssetLabel,
+		"mode":             item.Mode,
+		"clean":            item.Clean,
+		"has_conflicts":    item.HasConflicts,
+		"auto_applied":     item.AutoApplied,
+		"exit_code":        item.ExitCode,
+		"resolved_content": item.ResolvedContent,
+		"explanation":      item.Explanation,
+		"semantic_explain": item.SemanticExplain,
+		"warning":          item.Warning,
+		"diff":             item.Diff,
+		"summary":          s.repo.Summary(),
+	})
+}
+
+func (s *Server) handleUnityResolveAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
+		return
+	}
+	var req struct {
+		AutoApply *bool `json:"auto_apply"`
+	}
+	_ = decodeJSON(r, &req)
+	autoApply := true
+	if req.AutoApply != nil {
+		autoApply = *req.AutoApply
+	}
+
+	st := s.getUnityStatus(r.Context(), false)
+	if !st.IsUnityProject || !st.Ready {
+		st = s.getUnityStatus(r.Context(), true)
+	}
+	if !st.IsUnityProject || !st.Ready {
+		writeJSONError(w, http.StatusBadRequest, "Unity 智能合并尚未配置就绪，无法批量执行")
+		return
+	}
+
+	files, _, err := conflict.LoadAllConflicts(s.repo)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	conflict.AnnotateUnityAssets(files, st)
+
+	var items []unityResolveAPIItem
+	var cleanCount, appliedCount, conflictCount, errorCount int
+	for _, cf := range files {
+		if !cf.IsUnityAsset || cf.IsBinary || (cf.IsDeleteMod && len(cf.Hunks) == 0) {
+			continue
+		}
+		s.ensureBackup(cf.Path, cf.EOL)
+		mres, rerr := unity.ResolveAsset(r.Context(), s.repo, st, cf.Path)
+		if rerr != nil {
+			errorCount++
+			items = append(items, unityResolveAPIItem{
+				Path:       cf.Path,
+				AssetKind:  cf.UnityAssetKind,
+				AssetLabel: cf.UnityAssetLabel,
+				Mode:       "unity-yaml-merge",
+				Error:      rerr.Error(),
+			})
+			continue
+		}
+
+		item := unityResolveAPIItem{
+			Path:            mres.Path,
+			AssetKind:       mres.AssetKind,
+			AssetLabel:      mres.AssetLabel,
+			Mode:            "unity-yaml-merge",
+			Clean:           mres.Clean,
+			HasConflicts:    mres.HasConflicts,
+			ExitCode:        mres.ExitCode,
+			ResolvedContent: mres.MergedContent,
+			Explanation:     mres.Explanation,
+			SemanticExplain: mres.SemanticExplain,
+			Warning:         mres.Warning,
+			Diff:            conflict.ComputeLineDiff(cf.RawContent, mres.MergedContent, 3),
+		}
+		if mres.Clean {
+			cleanCount++
+			if autoApply {
+				if werr := conflict.WriteAndStageResolved(s.repo, cf.Path, mres.MergedContent, cf.EOL, cf.TrailingNL, true); werr != nil {
+					errorCount++
+					item.Error = werr.Error()
+				} else {
+					item.AutoApplied = true
+					appliedCount++
+				}
+			}
+		} else if mres.HasConflicts {
+			conflictCount++
+		}
+		items = append(items, item)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"total":          len(items),
+		"clean_count":    cleanCount,
+		"applied_count":  appliedCount,
+		"conflict_count": conflictCount,
+		"error_count":    errorCount,
+		"items":          items,
+		"summary":        s.repo.Summary(),
+	})
+}
+
+func (s *Server) handleUnityExplain(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimSpace(r.URL.Query().Get("path"))
+	if path == "" {
+		writeJSONError(w, http.StatusBadRequest, "缺少 path 参数")
+		return
+	}
+	st := s.getUnityStatus(r.Context(), false)
+	exp, err := unity.ExplainConflict(r.Context(), s.repo, st, path)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, exp)
 }
 
 func (s *Server) findConflictFile(path string) (conflict.ConflictFile, gitutil.ConflictContextMeta, error) {

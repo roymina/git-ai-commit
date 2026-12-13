@@ -8,10 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"git-ai-commit/internal/conflict"
 	"git-ai-commit/internal/gitutil"
+	"git-ai-commit/internal/unity"
 )
 
 func TestGUIServerAuthAndConflictFlow(t *testing.T) {
@@ -284,5 +287,148 @@ func TestGUIServerBranchEndpoints(t *testing.T) {
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("合并后删除分支应成功: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGUIServerUnityFlow(t *testing.T) {
+	if !gitutil.IsGitAvailable() {
+		t.Skip("系统未安装 git")
+	}
+	if runtime.GOOS != "windows" {
+		t.Skip("mock .cmd 脚本仅在 Windows 下执行")
+	}
+
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	writeF := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runGit("init")
+	runGit("config", "user.name", "Tester")
+	runGit("config", "user.email", "tester@example.com")
+
+	writeF("ProjectSettings/ProjectVersion.txt", "m_EditorVersion: 6000.0.43f1\n")
+	writeF("ProjectSettings/EditorSettings.asset", "%YAML 1.1\nEditorSettings:\n  m_SerializationMode: 2\n")
+	writeF("ProjectSettings/VersionControlSettings.asset", "%YAML 1.1\nVersionControlSettings:\n  m_Mode: Visible Meta Files\n")
+	writeF("Assets/Scenes/Main.unity", "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: Hero\n")
+	runGit("add", "-A")
+	runGit("commit", "-m", "init unity repo")
+
+	runGit("checkout", "-b", "feat/scene")
+	writeF("Assets/Scenes/Main.unity", "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: HeroTheirs\n")
+	runGit("add", "-A")
+	runGit("commit", "-m", "theirs scene")
+
+	runGit("checkout", "-")
+	writeF("Assets/Scenes/Main.unity", "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: HeroOurs\n")
+	runGit("add", "-A")
+	runGit("commit", "-m", "ours scene")
+
+	// 制造冲突
+	mergeCmd := exec.Command("git", "merge", "feat/scene")
+	mergeCmd.Dir = repoDir
+	_ = mergeCmd.Run()
+
+	// 在仓库局部配置指向 mock UnityYAMLMerge 脚本（合并后退出码 0）
+	mockYM := filepath.Join(t.TempDir(), "UnityYAMLMerge.cmd")
+	if err := os.WriteFile(mockYM, []byte("@echo off\r\n"+
+		"echo %%YAML 1.1> \"%~9\"\r\n"+
+		"echo --- !u!1 ^&100>> \"%~9\"\r\n"+
+		"echo GameObject:>> \"%~9\"\r\n"+
+		"echo   m_Name: HeroMerged>> \"%~9\"\r\n"+
+		"exit /b 0\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("config", "--local", "mergetool.unityyamlmerge.cmd", "'"+filepath.ToSlash(mockYM)+"' merge -p \"$BASE\" \"$REMOTE\" \"$LOCAL\" \"$MERGED\"")
+
+	srv, err := NewServer(Options{Dir: repoDir, Version: "test", NoAutoExit: true})
+	if err != nil {
+		t.Fatalf("NewServer 失败: %v", err)
+	}
+	h := srv.Handler()
+
+	callAPI := func(method, path string, body interface{}) *httptest.ResponseRecorder {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("X-Gix-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. 检查 /api/unity/status
+	rec := callAPI(http.MethodGet, "/api/unity/status", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/unity/status 失败: %d %s", rec.Code, rec.Body.String())
+	}
+	var ust unity.Status
+	if err := json.Unmarshal(rec.Body.Bytes(), &ust); err != nil {
+		t.Fatal(err)
+	}
+	if !ust.IsUnityProject || !ust.Ready || ust.EditorVersion != "6000.0.43f1" {
+		t.Fatalf("Unity 状态异常: %+v", ust)
+	}
+
+	// 2. 检查 /api/conflicts 已标注 is_unity_asset
+	rec = callAPI(http.MethodGet, "/api/conflicts", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/conflicts 失败: %d %s", rec.Code, rec.Body.String())
+	}
+	var cResp struct {
+		Files []conflict.ConflictFile `json:"files"`
+		Unity unity.Status            `json:"unity"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(cResp.Files) != 1 || !cResp.Files[0].IsUnityAsset || cResp.Files[0].UnityAssetKind != "scene" {
+		t.Fatalf("冲突列表未正确标注 Unity 场景资产: %+v", cResp.Files)
+	}
+
+	// 3. 调用 /api/unity/resolve，干净合并应自动应用并暂存
+	rec = callAPI(http.MethodPost, "/api/unity/resolve", map[string]interface{}{
+		"path":       "Assets/Scenes/Main.unity",
+		"auto_apply": true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/unity/resolve 失败: %d %s", rec.Code, rec.Body.String())
+	}
+	var rResp struct {
+		Clean       bool                `json:"clean"`
+		AutoApplied bool                `json:"auto_applied"`
+		Summary     gitutil.RepoSummary `json:"summary"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rResp); err != nil {
+		t.Fatal(err)
+	}
+	if !rResp.Clean || !rResp.AutoApplied || rResp.Summary.ConflictCount != 0 {
+		t.Fatalf("预期干净合并后自动应用并清除冲突: %+v", rResp)
+	}
+
+	// 校验磁盘内容已写入合并结果
+	disk, _ := os.ReadFile(filepath.Join(repoDir, "Assets", "Scenes", "Main.unity"))
+	if !strings.Contains(string(disk), "HeroMerged") {
+		t.Fatalf("工作区文件未写入合并结果: %s", string(disk))
 	}
 }

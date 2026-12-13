@@ -59,6 +59,8 @@ func run(args []string) error {
 			return runPushCommand(args[1:])
 		case "resolve", "conflict":
 			return runResolveCommand(args[1:])
+		case "unity":
+			return runUnityCommand(args[1:])
 		case "menu", "context-menu":
 			return runMenuCommand(args[1:])
 		case "config":
@@ -661,7 +663,8 @@ func printMainHelp() {
   gix ui [--dir 路径]                  直接打开 Gix 集成图形面板（也可在文件夹右键点击「Gix Git 助手」）
   gix pull [git pull 参数]             流式执行 git pull，遇合并冲突自动引导大模型解决
   gix push [git push 参数]             流式执行 git push，远端领先被拒时一键联动 pull + 解决冲突 + 重推
-  gix resolve [文件...]                终端交互式调用大模型解决当前仓库合并冲突（支持 -y / --gui）
+  gix resolve [文件...]                终端交互式解决当前仓库合并冲突（Unity 资产自动优先走 UnityYAMLMerge，支持 -y / --gui）
+  gix unity <status|setup>             检测 Unity 工程与 Smart Merge 状态，或通过 Unity CLI 一键配置
   gix menu <install|uninstall|status>  管理 Windows 资源管理器单入口右键菜单「Gix Git 助手」
   gix config <子命令>                  管理大模型配置（init / show / set / path / test）
   gix version                          显示版本号

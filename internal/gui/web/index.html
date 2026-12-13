@@ -136,6 +136,16 @@
       <polyline points="9 14 4 9 9 4"></polyline>
       <path d="M20 20v-7a4 4 0 0 0-4-4H4"></path>
     </symbol>
+    <symbol id="ic-unity" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 2.5L20 7.1v9.8L12 21.5 4 16.9V7.1L12 2.5z"></path>
+      <path d="M12 12l8-4.9"></path>
+      <path d="M12 12L4 7.1"></path>
+      <path d="M12 12v9.5"></path>
+    </symbol>
+    <symbol id="ic-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+    </symbol>
   </svg>
 
   <div class="app-shell">
@@ -203,6 +213,13 @@
             <div id="branch-list" class="branch-list"></div>
           </div>
         </div>
+
+        <!-- Unity 工程状态徽标（仅检测到 Unity 项目时显示） -->
+        <button id="unity-badge-btn" class="unity-badge hidden" type="button" title="检测到 Unity 工程，点击查看或配置 UnityYAMLMerge 智能合并">
+          <svg class="ic ic-sm"><use href="#ic-unity"></use></svg>
+          <span id="unity-badge-text">Unity</span>
+          <span id="unity-badge-dot" class="unity-dot dot-warn" aria-hidden="true"></span>
+        </button>
 
         <!-- 冲突警示微胶囊（仅存在冲突时显示） -->
         <button id="conflict-alert-pill" class="alert-pill hidden" type="button" title="前往处理合并冲突">
@@ -560,6 +577,24 @@
             </div>
           </div>
 
+          <!-- Unity 资产冲突路由提示横幅（按需显示） -->
+          <div id="unity-conflict-banner" class="banner hidden">
+            <div class="banner-body">
+              <svg class="ic banner-ic"><use href="#ic-unity"></use></svg>
+              <div>
+                <strong id="unity-conflict-banner-title">检测到 Unity 资产冲突</strong>
+                <div id="unity-conflict-banner-desc" class="meta-text"></div>
+              </div>
+            </div>
+            <div class="banner-actions">
+              <button id="btn-unity-banner-setup" class="btn btn-secondary btn-sm hidden" type="button">配置智能合并</button>
+              <button id="btn-unity-resolve-all" class="btn btn-primary btn-sm hidden" type="button">
+                <svg class="ic ic-sm"><use href="#ic-unity"></use></svg>
+                <span class="btn-label">Unity 智能合并全部</span>
+              </button>
+            </div>
+          </div>
+
           <!-- 全部解决后的收尾面板 -->
           <div id="resolve-finish-card" class="banner banner-success hidden">
             <div class="finish-left">
@@ -605,6 +640,7 @@
               <div class="pane-head conflict-head">
                 <div class="conflict-head-left">
                   <span id="active-conflict-path" class="diff-file-path mono">--</span>
+                  <span id="active-unity-tag" class="micro-tag tag-unity hidden"></span>
                   <span id="active-conflict-meta" class="micro-tag"></span>
                   <span id="marker-check-pill" class="micro-tag tag-warn hidden">含残留冲突标记</span>
                 </div>
@@ -616,6 +652,10 @@
                 </div>
 
                 <div class="conflict-head-actions">
+                  <button id="btn-unity-resolve-one" class="btn btn-accent-soft btn-sm hidden" type="button" title="使用 UnityYAMLMerge 语义合并，无冲突将自动应用并暂存">
+                    <svg class="ic ic-sm"><use href="#ic-unity"></use></svg>
+                    <span class="btn-label">Unity 智能合并</span>
+                  </button>
                   <button id="btn-ai-resolve-one" class="btn btn-accent-soft btn-sm" type="button">
                     <svg class="ic ic-sm"><use href="#ic-sparkles"></use></svg>
                     <span class="btn-label">AI 解决</span>
@@ -653,6 +693,18 @@
 
               <!-- 文本冲突主区 -->
               <div id="text-conflict-area" class="text-conflict-area">
+                <!-- Unity 语义冲突对象级说明条（按需显示） -->
+                <div id="unity-explain-box" class="unity-explain-bar hidden">
+                  <button id="btn-unity-explain-toggle" class="ai-explain-toggle" type="button" aria-expanded="true">
+                    <span class="micro-tag tag-unity">UnityYAMLMerge</span>
+                    <span id="unity-explain-summary" class="ai-explain-summary"></span>
+                    <svg class="ic ic-xs explain-chevron"><use href="#ic-chevron-down"></use></svg>
+                  </button>
+                  <div id="unity-explain-detail" class="unity-explain-detail">
+                    <pre id="unity-semantic-text" class="unity-semantic-pre hidden"></pre>
+                  </div>
+                </div>
+
                 <!-- 可折叠 AI 说明条 -->
                 <div id="ai-explain-box" class="ai-explain-bar hidden">
                   <button id="btn-explain-toggle" class="ai-explain-toggle" type="button" aria-expanded="false">
@@ -833,7 +885,26 @@
               </div>
             </div>
 
-            <!-- 分组 4：Windows 右键菜单 -->
+            <!-- 分组 4：Unity 工程智能合并 -->
+            <div class="settings-section">
+              <div class="settings-sec-head">
+                <h3>Unity 工程智能合并</h3>
+                <span id="settings-unity-pill" class="micro-tag">检测中</span>
+              </div>
+              <div class="settings-card">
+                <p id="settings-unity-desc" class="meta-text">自动探测当前仓库是否为 Unity 工程，并接入官方 UnityYAMLMerge 处理 .unity / .prefab 资产冲突。</p>
+                <div id="settings-unity-detail" class="info-box mono hidden"></div>
+                <div class="settings-actions">
+                  <button id="btn-settings-unity-open" class="btn btn-secondary btn-sm hidden" type="button">
+                    <svg class="ic ic-sm"><use href="#ic-unity"></use></svg>
+                    <span class="btn-label">查看诊断与配置</span>
+                  </button>
+                  <button id="btn-settings-unity-refresh" class="btn btn-ghost btn-sm" type="button">重新探测</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 分组 5：Windows 右键菜单 -->
             <div class="settings-section">
               <div class="settings-sec-head">
                 <h3>Windows 右键菜单</h3>
@@ -875,6 +946,109 @@
       <div class="modal-actions">
         <button id="modal-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
         <button id="modal-confirm-btn" class="btn btn-primary btn-sm" type="button">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Unity 智能合并诊断与配置弹窗 -->
+  <div id="unity-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="unity-modal-title">
+    <div class="modal-card unity-modal-card">
+      <div class="modal-head">
+        <div class="unity-modal-title-wrap">
+          <svg class="ic"><use href="#ic-unity"></use></svg>
+          <h3 id="unity-modal-title">Unity 智能合并 (UnityYAMLMerge)</h3>
+          <span id="unity-modal-status-pill" class="micro-tag">检测中</span>
+        </div>
+        <div class="unity-modal-head-actions">
+          <button id="btn-unity-modal-refresh" class="icon-btn icon-btn-sm" type="button" title="重新检测 Unity 配置" aria-label="重新检测">
+            <svg class="ic ic-sm"><use href="#ic-refresh"></use></svg>
+          </button>
+          <button id="unity-modal-close-btn" class="icon-btn icon-btn-sm" type="button" aria-label="关闭">
+            <svg class="ic ic-sm"><use href="#ic-x"></use></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="unity-modal-body">
+        <!-- 环境摘要 -->
+        <div id="unity-env-grid" class="unity-env-grid"></div>
+
+        <!-- 体检清单 -->
+        <div class="unity-section">
+          <div class="unity-section-title">配置体检清单</div>
+          <div id="unity-checks-list" class="unity-checks-list"></div>
+        </div>
+
+        <!-- 分支 A：已启用 Unity CLI -> 一键配置 -->
+        <div id="unity-cli-setup-box" class="unity-action-card hidden">
+          <div class="unity-action-head">
+            <strong>检测到 Unity CLI，支持一键配置</strong>
+            <span id="unity-cli-ver-tag" class="micro-tag tag-success"></span>
+          </div>
+          <p class="meta-text">将调用 <code>unity vcs merge-setup</code> 并在当前仓库局部 <code>.git/config</code> 与 <code>.gitattributes</code> 中写入 Smart Merge 配置（不污染全局 Git 配置）。</p>
+          <label class="checkbox-label">
+            <input id="unity-fix-ps-checkbox" type="checkbox" checked />
+            <span>同步修复 ProjectSettings（开启 Force Text 文本序列化与 Visible Meta Files）</span>
+          </label>
+          <div class="settings-actions">
+            <button id="btn-unity-oneclick-setup" class="btn btn-primary btn-sm" type="button">
+              <svg class="ic ic-sm"><use href="#ic-unity"></use></svg>
+              <span class="btn-label">一键配置 Unity 智能合并</span>
+            </button>
+          </div>
+          <div id="unity-setup-steps" class="unity-setup-steps hidden"></div>
+        </div>
+
+        <!-- 分支 B：未启用 Unity CLI -> 清晰分步引导 -->
+        <div id="unity-manual-guide-box" class="unity-guide-box hidden">
+          <div class="unity-guide-callout">
+            <div class="unity-guide-callout-head">
+              <strong>推荐：安装 Unity CLI 解锁一键配置与对象级冲突解释</strong>
+            </div>
+            <p class="meta-text">在 PowerShell 中运行以下命令安装后，点击右上角「重新检测」即可启用一键配置：</p>
+            <div class="code-copy-box">
+              <pre id="unity-guide-cli-cmd" class="mono"></pre>
+              <button class="icon-btn icon-btn-sm unity-copy-btn" data-copy-target="unity-guide-cli-cmd" type="button" title="复制命令">
+                <svg class="ic ic-sm"><use href="#ic-copy"></use></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="unity-section-title">或按以下步骤手动配置（仓库局部生效）</div>
+
+          <div class="unity-step-card">
+            <div class="unity-step-title">步骤 1：在 Unity 编辑器中开启文本序列化与可见 Meta</div>
+            <p class="meta-text">1) <code>Edit &gt; Project Settings &gt; Editor</code> → 将 <strong>Asset Serialization Mode</strong> 设为 <strong>Force Text</strong>。</p>
+            <p class="meta-text">2) <code>Edit &gt; Project Settings &gt; Version Control</code> → 将 <strong>Mode</strong> 设为 <strong>Visible Meta Files</strong>。</p>
+          </div>
+
+          <div class="unity-step-card">
+            <div class="unity-step-title">步骤 2：在仓库根目录 .gitattributes 中添加路由规则</div>
+            <div class="code-copy-box">
+              <pre id="unity-guide-gitattr" class="mono"></pre>
+              <button class="icon-btn icon-btn-sm unity-copy-btn" data-copy-target="unity-guide-gitattr" type="button" title="复制配置">
+                <svg class="ic ic-sm"><use href="#ic-copy"></use></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="unity-step-card">
+            <div class="unity-step-title">步骤 3：在当前仓库 .git/config 中添加 UnityYAMLMerge 配置</div>
+            <p class="meta-text">已自动填入本机探测到的 UnityYAMLMerge 路径（如未探测到请替换为本机实际路径）：</p>
+            <div class="code-copy-box">
+              <pre id="unity-guide-gitcfg" class="mono"></pre>
+              <button class="icon-btn icon-btn-sm unity-copy-btn" data-copy-target="unity-guide-gitcfg" type="button" title="复制配置">
+                <svg class="ic ic-sm"><use href="#ic-copy"></use></svg>
+              </button>
+            </div>
+          </div>
+
+          <div id="unity-guide-note" class="unity-guide-note meta-text"></div>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button id="unity-modal-done-btn" class="btn btn-secondary btn-sm" type="button">关闭</button>
       </div>
     </div>
   </div>

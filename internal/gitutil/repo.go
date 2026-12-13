@@ -881,6 +881,32 @@ func (r *Repo) commitRange(spec string, limit int) []CommitBrief {
 	return res
 }
 
+// ConfigGet 读取当前仓库生效的 Git 配置项（含 local 与 global）。
+func (r *Repo) ConfigGet(key string) (string, bool) {
+	out, err := r.runGit("config", "--get", key)
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(out), true
+}
+
+// ConfigGetLocal 仅读取当前仓库局部 .git/config 中的配置项。
+func (r *Repo) ConfigGetLocal(key string) (string, bool) {
+	out, err := r.runGit("config", "--local", "--get", key)
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(out), true
+}
+
+// ConfigSetLocal 向当前仓库局部 .git/config 写入配置项。
+func (r *Repo) ConfigSetLocal(key, value string) error {
+	if _, err := r.runGit("config", "--local", key, value); err != nil {
+		return fmt.Errorf("写入仓库本地 Git 配置 %s 失败: %w", key, err)
+	}
+	return nil
+}
+
 func (r *Repo) runGit(args ...string) (string, error) {
 	fullArgs := append([]string{"-c", "core.quotepath=false"}, args...)
 	cmd := exec.Command("git", fullArgs...)

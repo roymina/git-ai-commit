@@ -20,6 +20,7 @@ import (
 	"git-ai-commit/internal/llm"
 	"git-ai-commit/internal/shellmenu"
 	"git-ai-commit/internal/ui"
+	"git-ai-commit/internal/unity"
 )
 
 // runUICommand 从终端唤起 Gix 集成桌面面板。
@@ -270,9 +271,9 @@ func runResolveWorkflow(repo *gitutil.Repo, opts resolveCLIOptions) error {
 		return err
 	}
 	cfg := loadRes.Config
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 
 	allConflicts, meta, err := conflict.LoadAllConflicts(repo)
 	if err != nil {
@@ -286,22 +287,46 @@ func runResolveWorkflow(repo *gitutil.Repo, opts resolveCLIOptions) error {
 		return nil
 	}
 
+	unitySt := unity.Detect(ctx, repo)
+	conflict.AnnotateUnityAssets(allConflicts, unitySt)
+
 	targets := filterConflictTargets(allConflicts, opts.files)
 	if len(targets) == 0 {
 		return errors.New("指定的文件路径当前不在冲突列表中")
 	}
 
-	client := llm.NewClient(cfg.BaseURL, cfg.APIKey, cfg.Model, cfg.Temperature, cfg.TimeoutSec)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
+	var client *llm.Client
+	ensureLLMClient := func() (*llm.Client, error) {
+		if client != nil {
+			return client, nil
+		}
+		if verr := cfg.Validate(); verr != nil {
+			return nil, verr
+		}
+		client = llm.NewClient(cfg.BaseURL, cfg.APIKey, cfg.Model, cfg.Temperature, cfg.TimeoutSec)
+		return client, nil
+	}
+
 	reader := bufio.NewReader(os.Stdin)
 
-	fmt.Fprintf(os.Stderr, "%s 检测到 %d 个冲突文件（操作: %s | 模型: %s）\n",
-		ui.Cyan("冲突解决:"), len(targets), ui.Bold(string(meta.Operation)), ui.Bold(cfg.Model))
+	unityTag := ""
+	if unitySt.IsUnityProject {
+		if unitySt.Ready {
+			unityTag = " | Unity Smart Merge: 已就绪"
+		} else {
+			unityTag = " | Unity Smart Merge: 未配置"
+		}
+	}
+	fmt.Fprintf(os.Stderr, "%s 检测到 %d 个冲突文件（操作: %s | 模型: %s%s）\n",
+		ui.Cyan("冲突解决:"), len(targets), ui.Bold(string(meta.Operation)), ui.Bold(cfg.Model), unityTag)
 
 	for idx, cf := range targets {
-		fmt.Fprintf(os.Stderr, "\n%s [%d/%d] %s (%s)\n",
-			ui.Bold("▶"), idx+1, len(targets), ui.Yellow(cf.Path), cf.StatusCode)
+		assetHint := ""
+		if cf.IsUnityAsset {
+			assetHint = " [" + cf.UnityAssetLabel + "]"
+		}
+		fmt.Fprintf(os.Stderr, "\n%s [%d/%d] %s (%s)%s\n",
+			ui.Bold("▶"), idx+1, len(targets), ui.Yellow(cf.Path), cf.StatusCode, ui.Cyan(assetHint))
 
 		// 二进制或删除/修改冲突单独引导
 		if cf.IsBinary || (cf.IsDeleteMod && len(cf.Hunks) == 0) {
@@ -336,13 +361,78 @@ func runResolveWorkflow(repo *gitutil.Repo, opts resolveCLIOptions) error {
 			continue
 		}
 
+		// Unity 资产自动路由：已配置就绪时优先走 UnityYAMLMerge 语义合并（干净合并直接自动应用并暂存）
+		extraPrompt := cfg.ExtraPrompt
+		if cf.IsUnityAsset {
+			if unitySt.Ready {
+				spU := ui.StartSpinner(fmt.Sprintf("正在使用 UnityYAMLMerge 语义合并 %s...", cf.Path))
+				mres, uerr := unity.ResolveAsset(ctx, repo, unitySt, cf.Path)
+				spU.Stop()
+				if uerr != nil {
+					fmt.Fprintf(os.Stderr, "%s UnityYAMLMerge 处理失败: %v\n", ui.Yellow("提示:"), uerr)
+				} else if mres.Clean {
+					if werr := conflict.WriteAndStageResolved(repo, cf.Path, mres.MergedContent, cf.EOL, cf.TrailingNL, true); werr != nil {
+						return werr
+					}
+					fmt.Fprintf(os.Stderr, "%s [UnityYAMLMerge] %s（已自动写入并暂存）\n", ui.Green("✔"), mres.Explanation)
+					continue
+				} else if mres.HasConflicts {
+					fmt.Fprintf(os.Stderr, "%s [UnityYAMLMerge] %s\n", ui.Yellow("真冲突:"), mres.Explanation)
+					if mres.SemanticExplain != "" {
+						fmt.Fprintf(os.Stderr, "%s\n%s\n", ui.Cyan("Unity 对象/组件级变更说明:"), mres.SemanticExplain)
+						extraPrompt = strings.TrimSpace(extraPrompt + "\n\n注意：当前文件是 " + cf.UnityAssetLabel + "（Unity YAML），请保持 fileID/guid 引用完整。\nUnity 对象/组件级冲突说明：\n" + mres.SemanticExplain)
+					}
+					if opts.autoYes || !ui.IsTerminal(os.Stdin) {
+						fmt.Fprintf(os.Stderr, "%s %s 存在同属性语义冲突，自动模式已跳过，请在终端交互或 GUI 中确认。\n", ui.Yellow("跳过:"), cf.Path)
+						continue
+					}
+					ans, perr := promptLine(reader, os.Stderr, "请选择后续处理: [a] 转 AI 辅助解决 / [o] 本地(Ours) / [t] 远端(Theirs) / [s] 跳过 / [q] 退出: ")
+					if perr != nil {
+						if errors.Is(perr, io.EOF) {
+							return nil
+						}
+						return perr
+					}
+					switch strings.ToLower(strings.TrimSpace(ans)) {
+					case "o", "ours":
+						if err := repo.CheckoutConflictSide(cf.Path, "ours"); err != nil {
+							return err
+						}
+						fmt.Fprintf(os.Stderr, "%s 已采用本地版本并暂存 %s\n", ui.Green("✔"), cf.Path)
+						continue
+					case "t", "theirs":
+						if err := repo.CheckoutConflictSide(cf.Path, "theirs"); err != nil {
+							return err
+						}
+						fmt.Fprintf(os.Stderr, "%s 已采用远端版本并暂存 %s\n", ui.Green("✔"), cf.Path)
+						continue
+					case "q", "quit":
+						fmt.Fprintln(os.Stderr, "已退出冲突解决流程。")
+						return nil
+					case "", "a", "ai":
+						// 继续走下方 AI 辅助解决（已注入 Unity 语义说明）
+					default:
+						fmt.Fprintln(os.Stderr, ui.Dim("已跳过 "+cf.Path))
+						continue
+					}
+				}
+			} else {
+				fmt.Fprintf(os.Stderr, "%s 检测到 Unity 资产冲突但 UnityYAMLMerge 尚未配置就绪，建议先运行 `gix unity setup` 或查看 `gix unity status`。\n", ui.Yellow("警告:"))
+			}
+		}
+
+		llmClient, cerr := ensureLLMClient()
+		if cerr != nil {
+			return cerr
+		}
+
 		resolveOpts := conflict.ResolveOptions{
 			Language:         cfg.Language,
-			ExtraPrompt:      cfg.ExtraPrompt,
+			ExtraPrompt:      extraPrompt,
 			MaxFullFileRunes: cfg.MaxDiffChars,
 		}
 		sp := ui.StartSpinner(fmt.Sprintf("正在调用大模型分析并解决 %s (%d 处冲突)...", cf.Path, len(cf.Hunks)))
-		outcome, rerr := conflict.ResolveFileWithAI(ctx, client, cf, meta, resolveOpts)
+		outcome, rerr := conflict.ResolveFileWithAI(ctx, llmClient, cf, meta, resolveOpts)
 		sp.Stop()
 		if rerr != nil {
 			fmt.Fprintf(os.Stderr, "%s AI 解决 %s 失败: %v\n", ui.Red("错误:"), cf.Path, rerr)
@@ -404,9 +494,9 @@ func runResolveWorkflow(repo *gitutil.Repo, opts resolveCLIOptions) error {
 					continue
 				}
 				sp2 := ui.StartSpinner("正在按要求重新合并...")
-				nextOut, nerr := conflict.ResolveFileWithAI(ctx, client, cf, meta, conflict.ResolveOptions{
+				nextOut, nerr := conflict.ResolveFileWithAI(ctx, llmClient, cf, meta, conflict.ResolveOptions{
 					Language:         cfg.Language,
-					ExtraPrompt:      cfg.ExtraPrompt,
+					ExtraPrompt:      extraPrompt,
 					MaxFullFileRunes: cfg.MaxDiffChars,
 					Feedback:         fb,
 					PreviousContent:  outcome.ResolvedContent,
@@ -566,6 +656,151 @@ func filterConflictTargets(all []conflict.ConflictFile, wanted []string) []confl
 		}
 	}
 	return out
+}
+
+// runUnityCommand 检测 Unity 工程状态或通过 Unity CLI 一键配置 UnityYAMLMerge 智能合并。
+func runUnityCommand(args []string) error {
+	sub := "status"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	}
+	if sub == "help" || (len(args) > 0 && (args[0] == "-h" || args[0] == "--help")) {
+		fmt.Println(`用法: gix unity <子命令>
+
+子命令:
+  status                    探测当前仓库是否为 Unity 工程并检查 Smart Merge (UnityYAMLMerge) 配置状态
+  setup [--no-fix-settings] 当已启用 Unity CLI 时，一键配置仓库局部 Smart Merge 及 ProjectSettings`)
+		return nil
+	}
+
+	repo, err := gitutil.OpenRepo("")
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	switch sub {
+	case "status":
+		st := unity.Detect(ctx, repo)
+		if !st.IsUnityProject {
+			fmt.Println("当前 Git 仓库未检测到 Unity 工程（需包含 Assets 与 ProjectSettings 目录）。")
+			return nil
+		}
+		printUnityStatusCLI(st)
+		return nil
+
+	case "setup":
+		fs := flag.NewFlagSet("gix unity setup", flag.ContinueOnError)
+		var noFixSettings bool
+		fs.BoolVar(&noFixSettings, "no-fix-settings", false, "跳过自动修复 ProjectSettings（Force Text / Visible Meta Files）")
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+
+		st := unity.Detect(ctx, repo)
+		if !st.IsUnityProject {
+			return errors.New("当前仓库未检测到 Unity 工程目录")
+		}
+		if !st.CLIInstalled {
+			fmt.Fprintf(os.Stderr, "%s 未检测到 Unity CLI (unity)，无法自动执行一键设置。\n\n", ui.Yellow("提示:"))
+			printUnityManualGuideCLI(st)
+			return nil
+		}
+
+		sp := ui.StartSpinner("正在通过 Unity CLI 一键配置仓库局部 UnityYAMLMerge...")
+		res, serr := unity.SetupWithCLI(ctx, repo, unity.SetupOptions{
+			FixProjectSettings: !noFixSettings,
+		})
+		sp.Stop()
+		if serr != nil {
+			return serr
+		}
+		for _, step := range res.Steps {
+			mark := ui.Green("✔")
+			if !step.OK {
+				mark = ui.Yellow("!")
+			}
+			fmt.Printf("%s %s: %s\n", mark, ui.Bold(step.Name), step.Detail)
+			if step.Warning != "" {
+				fmt.Printf("  %s %s\n", ui.Yellow("注意:"), step.Warning)
+			}
+		}
+		if res.OK {
+			fmt.Printf("\n%s Unity 智能合并已配置就绪！解决 .unity / .prefab 冲突时将自动走 UnityYAMLMerge 流程。\n", ui.Green("✔"))
+		} else {
+			fmt.Printf("\n%s 部分检查项仍需关注，可运行 `gix unity status` 查看详情。\n", ui.Yellow("提示:"))
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("未知 unity 子命令 %q（支持: status, setup）", sub)
+	}
+}
+
+func printUnityStatusCLI(st unity.Status) {
+	stateLabel := ui.Yellow("待配置")
+	if st.Ready {
+		stateLabel = ui.Green("已就绪")
+	}
+	fmt.Printf("Unity 工程状态: %s\n", stateLabel)
+	fmt.Printf("  工程目录:       %s\n", st.ProjectRelPath)
+	fmt.Printf("  Unity 版本:     %s\n", defaultDisplay(st.EditorVersion, "未知"))
+	if st.CLIInstalled {
+		fmt.Printf("  Unity CLI:      %s (%s)\n", ui.Green("已启用"), defaultDisplay(st.CLIVersion, st.CLIPath))
+	} else {
+		fmt.Printf("  Unity CLI:      %s\n", ui.Yellow("未安装"))
+	}
+	fmt.Printf("  UnityYAMLMerge: %s\n", defaultDisplay(st.YAMLMergePath, "未找到"))
+	fmt.Println("\n配置体检清单:")
+	for _, c := range st.Checks {
+		mark := ui.Green("✔")
+		if !c.OK {
+			mark = ui.Yellow("!")
+		}
+		fmt.Printf("  %s %s — %s\n", mark, c.Label, c.Detail)
+		if c.Warning != "" {
+			fmt.Printf("    %s %s\n", ui.Dim("提示:"), c.Warning)
+		}
+	}
+	if !st.Ready {
+		fmt.Println()
+		if st.CLIInstalled {
+			fmt.Printf("检测到 Unity CLI 可用，运行 %s 即可一键完成全部配置。\n", ui.Cyan("gix unity setup"))
+		} else {
+			printUnityManualGuideCLI(st)
+		}
+	}
+}
+
+func printUnityManualGuideCLI(st unity.Status) {
+	g := st.ManualGuide
+	fmt.Println(ui.Bold("推荐：安装 Unity CLI 后运行 `gix unity setup` 一键配置："))
+	fmt.Printf("  %s\n\n", ui.Cyan(g.InstallCLICommand))
+	fmt.Println(ui.Bold("或按以下步骤手动配置（仓库局部生效）："))
+	fmt.Println("  1) Unity 中开启 Edit > Project Settings > Editor > Asset Serialization = Force Text")
+	fmt.Println("     并开启 Edit > Project Settings > Version Control > Mode = Visible Meta Files")
+	fmt.Println("  2) 在仓库根目录 .gitattributes 中添加：")
+	for _, line := range strings.Split(g.GitAttributesText, "\n") {
+		fmt.Printf("     %s\n", line)
+	}
+	fmt.Println("  3) 在仓库 .git/config 中添加：")
+	for _, line := range strings.Split(g.GitConfigText, "\n") {
+		fmt.Printf("     %s\n", line)
+	}
+	fmt.Printf("\n%s\n", ui.Dim(g.Note))
+}
+
+func defaultDisplay(v, fb string) string {
+	if strings.TrimSpace(v) == "" {
+		return fb
+	}
+	return v
 }
 
 // runMenuCommand 管理 Windows 资源管理器单入口右键菜单「Gix Git 助手」。

@@ -24,19 +24,22 @@ type ConflictHunk struct {
 
 // ConflictFile 完整描述一个存在冲突的工作区文件。
 type ConflictFile struct {
-	Path        string         `json:"path"`
-	StatusCode  string         `json:"status_code"` // UU, AA, DU, UD, DD
-	IsBinary    bool           `json:"is_binary"`
-	IsDeleteMod bool           `json:"is_delete_mod"`
-	EOL         string         `json:"eol"` // "\r\n" 或 "\n"
-	TrailingNL  bool           `json:"trailing_nl"`
-	RawContent  string         `json:"raw_content"` // 规范化为 \n 后的内容
-	Hunks       []ConflictHunk `json:"hunks"`
-	BaseText    string         `json:"base_text,omitempty"`
-	OursText    string         `json:"ours_text,omitempty"`
-	TheirsText  string         `json:"theirs_text,omitempty"`
-	HasOurs     bool           `json:"has_ours"`
-	HasTheirs   bool           `json:"has_theirs"`
+	Path            string         `json:"path"`
+	StatusCode      string         `json:"status_code"` // UU, AA, DU, UD, DD
+	IsBinary        bool           `json:"is_binary"`
+	IsDeleteMod     bool           `json:"is_delete_mod"`
+	IsUnityAsset    bool           `json:"is_unity_asset,omitempty"`
+	UnityAssetKind  string         `json:"unity_asset_kind,omitempty"`
+	UnityAssetLabel string         `json:"unity_asset_label,omitempty"`
+	EOL             string         `json:"eol"` // "\r\n" 或 "\n"
+	TrailingNL      bool           `json:"trailing_nl"`
+	RawContent      string         `json:"raw_content"` // 规范化为 \n 后的内容
+	Hunks           []ConflictHunk `json:"hunks"`
+	BaseText        string         `json:"base_text,omitempty"`
+	OursText        string         `json:"ours_text,omitempty"`
+	TheirsText      string         `json:"theirs_text,omitempty"`
+	HasOurs         bool           `json:"has_ours"`
+	HasTheirs       bool           `json:"has_theirs"`
 }
 
 var (
