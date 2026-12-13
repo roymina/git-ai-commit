@@ -1,0 +1,25 @@
+# Compiled binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+/dist/
+/git-ai-commit
+/gac
+/gic
+
+# Local config override (may contain API keys)
+.git-ai-commit.json
+
+# Test / coverage artifacts
+*.test
+*.out
+coverage.html
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
