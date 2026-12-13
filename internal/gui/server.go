@@ -217,6 +217,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/git/push", s.withAuth(s.handleGitPush))
 	s.mux.HandleFunc("/api/git/cancel", s.withAuth(s.handleGitCancel))
 
+	// 本地与远程分支管理
+	s.mux.HandleFunc("/api/branches", s.withAuth(s.handleBranchesList))
+	s.mux.HandleFunc("/api/branches/checkout", s.withAuth(s.handleBranchCheckout))
+	s.mux.HandleFunc("/api/branches/create", s.withAuth(s.handleBranchCreate))
+	s.mux.HandleFunc("/api/branches/rename", s.withAuth(s.handleBranchRename))
+	s.mux.HandleFunc("/api/branches/delete", s.withAuth(s.handleBranchDelete))
+	s.mux.HandleFunc("/api/branches/merge", s.withAuth(s.handleBranchMerge))
+	s.mux.HandleFunc("/api/branches/fetch", s.withAuth(s.handleBranchFetch))
+
 	// AI 冲突解决全流程
 	s.mux.HandleFunc("/api/conflicts", s.withAuth(s.handleConflictsList))
 	s.mux.HandleFunc("/api/conflicts/resolve", s.withAuth(s.handleConflictResolve))
@@ -553,6 +562,174 @@ func (s *Server) handleGitCancel(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleBranchesList(w http.ResponseWriter, r *http.Request) {
+	list, err := s.repo.ListBranches()
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleBranchCheckout(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name      string `json:"name"`
+		IsRemote  bool   `json:"is_remote"`
+		LocalName string `json:"local_name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	checked, err := s.repo.CheckoutBranch(req.Name, req.IsRemote, req.LocalName)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	branches, _ := s.repo.ListBranches()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":       true,
+		"branch":   checked,
+		"summary":  s.repo.Summary(),
+		"branches": branches,
+	})
+}
+
+func (s *Server) handleBranchCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name       string `json:"name"`
+		StartPoint string `json:"start_point"`
+		Checkout   *bool  `json:"checkout"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	checkout := true
+	if req.Checkout != nil {
+		checkout = *req.Checkout
+	}
+	if err := s.repo.CreateBranch(req.Name, req.StartPoint, checkout); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	branches, _ := s.repo.ListBranches()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":       true,
+		"summary":  s.repo.Summary(),
+		"branches": branches,
+	})
+}
+
+func (s *Server) handleBranchRename(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		OldName string `json:"old_name"`
+		NewName string `json:"new_name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.repo.RenameBranch(req.OldName, req.NewName); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	branches, _ := s.repo.ListBranches()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":       true,
+		"summary":  s.repo.Summary(),
+		"branches": branches,
+	})
+}
+
+func (s *Server) handleBranchDelete(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name      string `json:"name"`
+		ShortName string `json:"short_name"`
+		Remote    string `json:"remote"`
+		IsRemote  bool   `json:"is_remote"`
+		Force     bool   `json:"force"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.IsRemote {
+		remote := strings.TrimSpace(req.Remote)
+		short := strings.TrimSpace(req.ShortName)
+		if remote == "" && strings.Contains(req.Name, "/") {
+			idx := strings.IndexByte(req.Name, '/')
+			remote = req.Name[:idx]
+			short = req.Name[idx+1:]
+		}
+		if _, err := s.repo.DeleteRemoteBranch(r.Context(), remote, short); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else {
+		unmerged, err := s.repo.DeleteLocalBranch(req.Name, req.Force)
+		if err != nil {
+			if unmerged {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"error":    err.Error(),
+					"unmerged": true,
+				})
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	branches, _ := s.repo.ListBranches()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":       true,
+		"summary":  s.repo.Summary(),
+		"branches": branches,
+	})
+}
+
+func (s *Server) handleBranchMerge(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Source string `json:"source"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.repo.MergeBranch(r.Context(), req.Source)
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	branches, _ := s.repo.ListBranches()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":       res.Success,
+		"result":   res,
+		"error":    errText,
+		"summary":  s.repo.Summary(),
+		"branches": branches,
+	})
+}
+
+func (s *Server) handleBranchFetch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Remote string `json:"remote"`
+	}
+	_ = decodeJSON(r, &req)
+	out, err := s.repo.FetchPrune(r.Context(), req.Remote)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	branches, _ := s.repo.ListBranches()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":       true,
+		"output":   out,
+		"summary":  s.repo.Summary(),
+		"branches": branches,
+	})
 }
 
 func (s *Server) beginStreamTask(parent context.Context) (context.Context, context.CancelFunc) {
