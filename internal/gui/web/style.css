@@ -242,16 +242,17 @@ html, body {
   width: 24px;
   height: 24px;
   border-radius: 6px;
-  background: var(--btn-primary-bg);
-  color: var(--btn-primary-fg);
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   user-select: none;
+  overflow: hidden;
+}
+.brand-mark img {
+  width: 24px;
+  height: 24px;
+  display: block;
 }
 
 .repo-trigger {

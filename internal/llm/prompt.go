@@ -33,49 +33,47 @@ func BuildRevisionPrompt(feedback string, opts GenerateOptions) string {
 	if opts.OneLine {
 		sb.WriteString(" 仅输出单行标题，不要包含正文。")
 	} else {
-		sb.WriteString(" 保持完整的「标题 + 空行 + 分点正文说明（必要时含脚注）」结构，内容具体充实。")
+		sb.WriteString(" 保持「简洁标题 + 空行 + 2-3 条简短要点」的紧凑结构，表达精炼不啰嗦。")
 	}
 	return sb.String()
 }
 
 func buildSystemPrompt(opts GenerateOptions) string {
-	langRule := "标题（subject）、正文（body）和脚注说明必须使用清晰、自然的简体中文编写（保留准确的代码标识符、API 名称、命令和英文 scope）。"
+	langRule := "标题和正文使用简洁、自然的简体中文编写，措辞凝练不啰嗦（保留准确的代码标识符和英文 scope）。"
 	example := `标准输出示例：
-feat(gui): 重构桌面面板为现代极简风格并新增分支管理
+feat(gui): 重构桌面界面并新增分支管理
 
-- 取消左侧边栏，改为顶部一体化导航栏并新增浅色/深色主题切换
-- 将提交页重构为经典两栏布局，增大代码 Diff 预览区域并将低频选项收纳至弹出面板
-- 新增本地与远程分支管理（切换、新建、重命名、合并、删除与 Fetch Prune）
-- 补充 gitutil 分支引擎及 GUI 分支接口单元测试`
+- 改为顶部一体化导航与浅色/深色主题切换
+- 提交页重构为两栏布局并收纳低频选项
+- 新增本地与远程分支切换、新建、合并及删除`
 	if opts.OneLine {
 		example = "标准输出示例：\nfeat(auth): 支持自定义模型 API 地址与密钥校验"
 	}
 
 	if opts.Language == "en" {
-		langRule = "Write the subject, body, and footer in clear, imperative English (e.g., 'add', 'fix', 'refactor', not 'added' or 'fixes')."
+		langRule = "Write the subject and body in concise, imperative English (e.g., 'add', 'fix', 'refactor'). Keep every line brief and direct."
 		if opts.OneLine {
 			example = "Example:\nfeat(auth): support custom model base URL and API key validation"
 		} else {
 			example = `Example:
-feat(gui): redesign desktop workbench and add branch management
+feat(gui): simplify desktop UI and add branch management
 
-- replace the sidebar with a unified top navigation bar and light/dark theme switch
-- convert the commit view into a two-column layout with a wider diff stage and options popover
-- add local and remote branch operations (checkout, create, rename, merge, delete, fetch prune)
-- add unit tests for gitutil branch operations and GUI branch endpoints`
+- switch to unified top navigation with light/dark theme toggle
+- redesign commit view as two columns with options popover
+- add local and remote branch checkout, create, merge, and delete`
 		}
 	}
 
-	bodyRule := `- 默认必须输出完整的 Conventional Commits 多行结构：标题后空一行，撰写清晰充实的正文（body），不要只输出干瘪的单行标题。
-- 正文使用 2-5 条 "- " 列表分点说明：写清改动了哪些模块/组件、具体实现或修复内容以及变更动机/解决的问题，避免空洞复述标题。
-- 仅当本次变更确属极微小改动（如 1-2 行拼写修正或单行注释调整）时，才可精简为 1 条说明或省略正文。
-- 脚注（footer，按需）：若存在不兼容/破坏性变更，在正文后空一行补充 "BREAKING CHANGE: <具体影响与迁移说明>"；若开发者提示或上下文明确包含 Issue/PR 编号，补充 "Refs: #<编号>" 或 "Closes: #<编号>"。`
+	bodyRule := `- 默认输出紧凑的 Conventional Commits 多行结构：标题后空一行，附带 2-3 条简短的 "- " 要点列表。
+- 每条要点控制在一句短话内（中文约 12-28 字），只概括核心变更，不要展开函数/参数等琐碎细节，也不要重复标题。
+- 仅当改动非常小（如单一小修复或几行微调）时，精简为 1 条要点或仅保留标题。
+- 仅在存在不兼容变更或上下文明确提及 Issue 时，才在末尾补充 "BREAKING CHANGE: ..." 或 "Refs: #..."。`
 	if opts.OneLine {
 		bodyRule = "- 必须只输出唯一一行标题（subject），禁止输出空行或任何正文（body）与脚注。"
 	}
 
 	var sb strings.Builder
-	sb.WriteString(`你是一位资深软件工程师，专门根据 Git 暂存区变更生成符合 Conventional Commits 1.0.0（约定式提交）规范的高质量 Git Commit Message。
+	sb.WriteString(`你是一位资深软件工程师，专门根据 Git 暂存区变更生成符合 Conventional Commits 1.0.0（约定式提交）规范、精炼清晰的 Git Commit Message。
 
 必须严格遵守以下规则：
 1. 标准结构（Conventional Commits 1.0.0）：
@@ -83,27 +81,27 @@ feat(gui): redesign desktop workbench and add branch management
 
    <body>
 
-   <footer>（可选）
-   - scope 为小写英文模块/领域名（如 cli、gui、gitutil、config、api、docs），尽量结合变更路径提供准确的 scope；仅在改动跨全仓且无法归类时省略括号写作 <type>: <subject>。
+   <footer>（按需）
+   - scope 为小写英文模块名（如 cli、gui、gitutil、config、api、docs）；改动跨全仓时可省略括号写作 <type>: <subject>。
 2. 允许的 type（仅限以下标准类型）：
    - feat: 新增功能
    - fix: 修复缺陷
    - docs: 仅文档变更
-   - style: 不影响代码逻辑的格式/样式调整
-   - refactor: 重构（既不新增功能也不修复 bug）
+   - style: 格式/样式调整
+   - refactor: 重构
    - perf: 性能优化
-   - test: 新增或修改测试
-   - build: 构建系统或外部依赖变更
-   - ci: CI/CD 配置变更
-   - chore: 其他不修改源码或测试的杂项维护
-   - revert: 回滚历史提交
+   - test: 测试变更
+   - build: 构建或依赖变更
+   - ci: CI/CD 变更
+   - chore: 杂项维护
+   - revert: 回滚提交
 3. 标题（subject）要求：
-   - 准确、具体地概括本次改动的核心意图，禁止“更新代码”“修改文件”“优化功能”等空泛表述。
-   - 建议控制在 50 个字符以内（最多不超过 72 个字符），末尾不要加句号（"." 或 "。"）。
+   - 一句话精准概括核心改动，禁止“更新代码”“修改文件”等空泛表述。
+   - 尽量精简在 35 字符以内（最多不超过 50 字符），末尾不要加句号（"." 或 "。"）。
 4. 语言要求：
    - `)
 	sb.WriteString(langRule)
-	sb.WriteString("\n5. 正文（body）与脚注（footer）要求：\n")
+	sb.WriteString("\n5. 正文（body）与长度控制：\n")
 	sb.WriteString(bodyRule)
 	sb.WriteString("\n6. 输出要求：\n")
 	sb.WriteString(`   - 只输出最终可直接用于 git commit 的纯文本 commit message。
@@ -124,9 +122,9 @@ feat(gui): redesign desktop workbench and add branch management
 func buildUserPrompt(ctx gitutil.ChangeContext, opts GenerateOptions) string {
 	var sb strings.Builder
 	if opts.OneLine {
-		sb.WriteString("请根据以下 Git 暂存区变更生成单行 Conventional Commits（约定式提交）标题。\n\n")
+		sb.WriteString("请根据以下 Git 暂存区变更生成简洁的单行 Conventional Commits（约定式提交）标题。\n\n")
 	} else {
-		sb.WriteString("请根据以下 Git 暂存区变更生成完整、详实的 Conventional Commits（约定式提交）信息（包含标准标题、空行和分点正文说明）。\n\n")
+		sb.WriteString("请根据以下 Git 暂存区变更生成简洁、规范的 Conventional Commits（约定式提交）信息（标题 + 空行 + 2-3 条简短要点，控制篇幅不啰嗦）。\n\n")
 	}
 
 	if ctx.Branch != "" {

@@ -23,17 +23,17 @@ func TestBuildInitialMessagesConventionalCommitsDefault(t *testing.T) {
 
 	for _, want := range []string{
 		"Conventional Commits 1.0.0",
-		"默认必须输出完整的 Conventional Commits 多行结构",
+		"默认输出紧凑的 Conventional Commits 多行结构",
 		"<body>",
-		"BREAKING CHANGE",
+		"2-3 条简短",
 		"\n- ",
 	} {
 		if !strings.Contains(sys, want) {
 			t.Errorf("默认系统提示词缺少关键约束 %q", want)
 		}
 	}
-	if !strings.Contains(usr, "分点正文说明") {
-		t.Errorf("默认用户提示词应强调包含分点正文说明")
+	if !strings.Contains(usr, "2-3 条简短要点") {
+		t.Errorf("默认用户提示词应强调 2-3 条简短要点")
 	}
 
 	// 单行模式应严格禁止正文
@@ -41,7 +41,7 @@ func TestBuildInitialMessagesConventionalCommitsDefault(t *testing.T) {
 	if !strings.Contains(oneLineMsgs[0].Content, "禁止输出空行或任何正文") {
 		t.Errorf("OneLine 模式应禁止输出正文")
 	}
-	if strings.Contains(oneLineMsgs[0].Content, "默认必须输出完整的 Conventional Commits 多行结构") {
+	if strings.Contains(oneLineMsgs[0].Content, "默认输出紧凑的 Conventional Commits 多行结构") {
 		t.Errorf("OneLine 模式不应要求多行正文")
 	}
 }

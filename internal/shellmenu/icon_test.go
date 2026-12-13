@@ -2,9 +2,11 @@ package shellmenu
 
 import (
 	"bytes"
+	"encoding/binary"
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -22,15 +24,32 @@ func TestEnsureIconFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// ICO 头至少 22 字节，前 6 字节为 00 00 01 00 01 00
-	if len(data) <= 22 || !bytes.Equal(data[:6], []byte{0, 0, 1, 0, 1, 0}) {
-		t.Fatalf("ICO 文件头格式不正确，长度=%d", len(data))
+	if len(data) < 6 {
+		t.Fatalf("ICO 文件过短: %d", len(data))
 	}
-	img, err := png.Decode(bytes.NewReader(data[22:]))
-	if err != nil {
-		t.Fatalf("ICO 内嵌 PNG 解码失败: %v", err)
+	if !bytes.Equal(data[:4], []byte{0, 0, 1, 0}) {
+		t.Fatalf("ICO 文件头标识不正确: %v", data[:4])
 	}
-	if img.Bounds().Dx() != 64 || img.Bounds().Dy() != 64 {
-		t.Fatalf("期望 64x64 图标，实际 %dx%d", img.Bounds().Dx(), img.Bounds().Dy())
+	count := int(binary.LittleEndian.Uint16(data[4:6]))
+	if count != len(iconSizes) {
+		t.Fatalf("期望 %d 个分辨率图标，实际 %d", len(iconSizes), count)
+	}
+
+	for i, wantSize := range iconSizes {
+		entryOff := 6 + i*16
+		sizeBytes := binary.LittleEndian.Uint32(data[entryOff+8 : entryOff+12])
+		imgOff := binary.LittleEndian.Uint32(data[entryOff+12 : entryOff+16])
+		img, err := png.Decode(bytes.NewReader(data[imgOff : imgOff+sizeBytes]))
+		if err != nil {
+			t.Fatalf("第 %d 个内嵌 PNG 解码失败: %v", i, err)
+		}
+		if img.Bounds().Dx() != wantSize || img.Bounds().Dy() != wantSize {
+			t.Fatalf("期望 %dx%d 图标，实际 %dx%d", wantSize, wantSize, img.Bounds().Dx(), img.Bounds().Dy())
+		}
+	}
+
+	svg := IconSVG()
+	if !strings.Contains(svg, "<svg") || !strings.Contains(svg, "viewBox=\"0 0 64 64\"") {
+		t.Fatalf("IconSVG 格式异常")
 	}
 }

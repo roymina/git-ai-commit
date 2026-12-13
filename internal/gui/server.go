@@ -195,6 +195,8 @@ func (s *Server) triggerShutdown() {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/", s.handleIndex)
+	s.mux.HandleFunc("/favicon.svg", s.handleFaviconSVG)
+	s.mux.HandleFunc("/favicon.ico", s.handleFaviconICO)
 	s.mux.HandleFunc("/assets/", s.handleAsset)
 
 	// 生命周期心跳与退出
@@ -282,6 +284,30 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write([]byte(page))
+}
+
+var (
+	faviconICOOnce sync.Once
+	faviconICOData []byte
+)
+
+func (s *Server) handleFaviconSVG(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write([]byte(shellmenu.IconSVG()))
+}
+
+func (s *Server) handleFaviconICO(w http.ResponseWriter, r *http.Request) {
+	faviconICOOnce.Do(func() {
+		faviconICOData, _ = shellmenu.IconICOBytes()
+	})
+	if len(faviconICOData) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/x-icon")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write(faviconICOData)
 }
 
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
