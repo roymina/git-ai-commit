@@ -97,8 +97,21 @@ func BuildChatCompletionsURL(baseURL string) string {
 	return clean + "/chat/completions"
 }
 
-// Complete 发送对话消息并返回清洗后的文本结果。
+// Complete 发送对话消息并返回清洗后的文本结果（适用于 Commit Message）。
 func (c *Client) Complete(ctx context.Context, messages []Message) (Result, error) {
+	res, err := c.CompleteRaw(ctx, messages)
+	if err != nil {
+		return Result{}, err
+	}
+	res.Content = CleanCommitMessage(res.Content)
+	if res.Content == "" {
+		return Result{}, errors.New("大模型返回了空的 commit message，请检查模型配置或重试")
+	}
+	return res, nil
+}
+
+// CompleteRaw 发送对话消息并返回保留原始代码格式的文本（仅剥离推理模型的 <think> 标签）。
+func (c *Client) CompleteRaw(ctx context.Context, messages []Message) (Result, error) {
 	temp := c.Temperature
 	req := chatRequest{
 		Model:       c.Model,
@@ -116,11 +129,18 @@ func (c *Client) Complete(ctx context.Context, messages []Message) (Result, erro
 			return Result{}, err
 		}
 	}
-	res.Content = CleanCommitMessage(res.Content)
-	if res.Content == "" {
-		return Result{}, errors.New("大模型返回了空的 commit message，请检查模型配置或重试")
+	res.Content = StripThinkTags(res.Content)
+	if strings.TrimSpace(res.Content) == "" {
+		return Result{}, errors.New("大模型返回了空内容，请检查模型配置或重试")
 	}
 	return res, nil
+}
+
+// StripThinkTags 剥离推理模型输出的 <think>...</think> 思考块，保留代码内容缩进与换行。
+func StripThinkTags(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = thinkTagRegexp.ReplaceAllString(s, "")
+	return s
 }
 
 // TestConnection 发送一条极简请求，用于验证 Base URL、API Key 与模型是否可用。

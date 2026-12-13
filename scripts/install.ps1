@@ -1,20 +1,23 @@
 ﻿<#
 .SYNOPSIS
-    编译并将 git-ai-commit.exe 安装到 Windows 用户目录，同时自动加入用户 PATH 并创建命令缩写。
+    编译并安装 Gix（CLI: gix.exe / git-ai-commit.exe，无黑框 GUI: gix-gui.exe），自动加入用户 PATH 并注册 Windows 右键菜单。
 .DESCRIPTION
-    安装完成后可在任意 Git 仓库目录下直接运行：
-      git-ai-commit
-      git ai-commit
-      gic            (默认短命令，PowerShell / CMD / Git Bash 均无冲突)
+    安装完成后：
+      1. 在资源管理器任意 Git 文件夹内右键（Win11 下 Shift+右键 或「显示更多选项」）点击「Gix Git 助手」直接唤出集成面板。
+      2. 在终端运行：gix / gix ui / gix pull / gix push / gix resolve / gix menu / git ai-commit
 .EXAMPLE
     .\scripts\install.ps1
-    .\scripts\install.ps1 -Aliases @("gic", "gac")
+    .\scripts\install.ps1 -Aliases @("gix", "gic")
+    .\scripts\install.ps1 -NoContextMenu
+    .\scripts\install.ps1 -UninstallMenu
 #>
 [CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\git-ai-commit"),
-    [string[]]$Aliases = @("gic"),
+    [string[]]$Aliases = @("gix"),
     [switch]$NoAlias,
+    [switch]$NoContextMenu,
+    [switch]$UninstallMenu,
     [switch]$OverridePsGc,
     [switch]$NoPathUpdate
 )
@@ -24,6 +27,18 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $ProjectRoot
 try {
+    $CliExePath = Join-Path $InstallDir "git-ai-commit.exe"
+    $GuiExePath = Join-Path $InstallDir "gix-gui.exe"
+
+    if ($UninstallMenu) {
+        if (Test-Path $CliExePath) {
+            & $CliExePath menu uninstall
+        } else {
+            & go run .\cmd\git-ai-commit menu uninstall
+        }
+        return
+    }
+
     if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
         throw "未找到 Go 编译器，请先安装 Go 并确保其在 PATH 中。"
     }
@@ -32,13 +47,19 @@ try {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
 
-    $ExePath = Join-Path $InstallDir "git-ai-commit.exe"
-    Write-Host "正在编译 git-ai-commit.exe ..." -ForegroundColor Cyan
-    & go build -trimpath -ldflags "-s -w" -o $ExePath .\cmd\git-ai-commit
+    Write-Host "正在编译 CLI (git-ai-commit.exe / gix.exe) ..." -ForegroundColor Cyan
+    & go build -trimpath -ldflags "-s -w" -o $CliExePath .\cmd\git-ai-commit
     if ($LASTEXITCODE -ne 0) {
-        throw "go build 失败，退出码: $LASTEXITCODE"
+        throw "编译 CLI 失败，退出码: $LASTEXITCODE"
     }
-    Write-Host "已编译输出: $ExePath" -ForegroundColor Green
+    Write-Host "已编译输出: $CliExePath" -ForegroundColor Green
+
+    Write-Host "正在编译无黑框桌面 GUI (gix-gui.exe) ..." -ForegroundColor Cyan
+    & go build -trimpath -ldflags "-s -w -H=windowsgui" -o $GuiExePath .\cmd\gix-gui
+    if ($LASTEXITCODE -ne 0) {
+        throw "编译 GUI 失败，退出码: $LASTEXITCODE"
+    }
+    Write-Host "已编译输出: $GuiExePath" -ForegroundColor Green
 
     $CreatedAliases = @()
     if (-not $NoAlias -and $Aliases.Count -gt 0) {
@@ -49,7 +70,7 @@ try {
                 $cleanName = $cleanName.Substring(0, $cleanName.Length - 4)
             }
             $AliasPath = Join-Path $InstallDir "$cleanName.exe"
-            Copy-Item -Path $ExePath -Destination $AliasPath -Force
+            Copy-Item -Path $CliExePath -Destination $AliasPath -Force
             $CreatedAliases += $cleanName
             Write-Host "已创建短命令缩写: $cleanName ($AliasPath)" -ForegroundColor Green
         }
@@ -79,6 +100,14 @@ try {
         }
     }
 
+    if (-not $NoContextMenu) {
+        Write-Host "正在注册 Windows 资源管理器单入口右键菜单「Gix Git 助手」..." -ForegroundColor Cyan
+        & $CliExePath menu install --exe $GuiExePath
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "警告: 右键菜单注册失败，可稍后手动运行 `gix menu install` 重试。" -ForegroundColor Yellow
+        }
+    }
+
     if ($OverridePsGc) {
         $ProfileDir = Split-Path -Parent $PROFILE
         if (-not (Test-Path $ProfileDir)) {
@@ -104,22 +133,13 @@ $MarkerEnd
             $Separator = if ($ExistingContent.Length -gt 0 -and -not $ExistingContent.EndsWith("`n")) { "`r`n`r`n" } elseif ($ExistingContent.Length -gt 0) { "`r`n" } else { "" }
             Add-Content -Path $PROFILE -Value ($Separator + $Block) -Encoding UTF8
             Write-Host "已在 PowerShell 配置文件中将 gc 绑定到 git-ai-commit: $PROFILE" -ForegroundColor Green
-            Write-Host "提示: 重新打开 PowerShell 或执行 `. `$PROFILE` 后即可直接输入 `gc` 使用。" -ForegroundColor Yellow
         }
-    } elseif ($CreatedAliases -contains "gc") {
-        Write-Host ""
-        Write-Host "注意: PowerShell 默认内置了别名 gc -> Get-Content，会优先于 gc.exe。" -ForegroundColor Yellow
-        Write-Host "  • CMD / Git Bash 中可直接输入: gc" -ForegroundColor DarkGray
-        Write-Host "  • PowerShell 中推荐使用无冲突缩写: gac" -ForegroundColor DarkGray
-        Write-Host "  • 若希望在 PowerShell 中也直接输入 gc，请运行: .\scripts\install.ps1 -OverridePsGc" -ForegroundColor Yellow
     }
 
     Write-Host ""
-    Write-Host "安装完成！你可以运行以下命令开始配置:" -ForegroundColor Green
-    Write-Host "  git-ai-commit config init" -ForegroundColor White
-    Write-Host "然后在任意 Git 仓库目录下运行:" -ForegroundColor Green
-    $CmdList = @("git-ai-commit", "git ai-commit") + $CreatedAliases
-    Write-Host ("  " + ($CmdList -join "  /  ")) -ForegroundColor White
+    Write-Host "安装完成！" -ForegroundColor Green
+    Write-Host "  • 图形界面: 在任意 Git 文件夹内右键（Win11 按 Shift+右键 或「显示更多选项」）点击「Gix Git 助手」" -ForegroundColor White
+    Write-Host "  • 终端命令: gix / gix ui / gix pull / gix push / gix resolve / gix config init" -ForegroundColor White
 }
 finally {
     Pop-Location

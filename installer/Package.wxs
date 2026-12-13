@@ -1,0 +1,153 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="Gix Git 助手"
+           Manufacturer="Gix (git-ai-commit)"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="7B2A8F4D-9E61-4C53-B1F0-2E94C38A61D2"
+           Scope="perUser"
+           Language="2052">
+
+    <SummaryInformation Description="Gix — Windows AI Git 桌面面板与命令行工具（AI 提交 / Pull / Push / 大模型冲突解决）"
+                        Manufacturer="Gix (git-ai-commit)" />
+
+    <MajorUpgrade DowngradeErrorMessage="系统中已安装更新版本的 [ProductName]，无法降级安装。"
+                  AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- 控制面板（添加/删除程序）与开始菜单共用的产品图标 -->
+    <Icon Id="GixAppIcon.ico" SourceFile="$(var.StagingDir)\gix.ico" />
+    <Property Id="ARPPRODUCTICON" Value="GixAppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/roymina/git-ai-commit" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+
+    <!-- 中文图形化安装向导（支持自定义安装路径与勾选右键菜单 / PATH 组件） -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <ui:WixUI Id="WixUI_FeatureTree" />
+
+    <!-- 目录规划（每用户免管理员权限安装到 %LOCALAPPDATA%\Programs\Gix） -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Gix" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppStartMenuDir" Name="Gix Git 助手" />
+    </StandardDirectory>
+
+    <!-- 安装特性树：支持用户按需勾选 -->
+    <Feature Id="CoreFeature"
+             Title="Gix 核心程序"
+             Description="安装 gix.exe、git-ai-commit.exe、无黑框桌面面板 gix-gui.exe 与开始菜单快捷方式。"
+             Level="1"
+             AllowAbsent="no"
+             ConfigurableDirectory="INSTALLFOLDER">
+      <ComponentGroupRef Id="CoreComponents" />
+      <ComponentGroupRef Id="StartMenuComponents" />
+
+      <Feature Id="ContextMenuFeature"
+               Title="Windows 资源管理器右键菜单「Gix Git 助手」"
+               Description="免管理员权限在文件夹空白处和文件夹图标右键添加单入口「Gix Git 助手」，点击直接唤出集成面板（卸载时自动清理）。"
+               Level="1">
+        <ComponentGroupRef Id="ContextMenuComponents" />
+      </Feature>
+
+      <Feature Id="PathFeature"
+               Title="添加到当前用户 PATH 环境变量"
+               Description="将安装目录加入用户 PATH，安装后可在任意终端直接运行 gix / gix ui / gix pull / gix push / gix resolve。"
+               Level="1">
+        <ComponentGroupRef Id="PathComponents" />
+      </Feature>
+    </Feature>
+
+    <!-- 组件 1：核心可执行文件与图标 -->
+    <ComponentGroup Id="CoreComponents" Directory="INSTALLFOLDER">
+      <Component Id="GixCoreBinaries" Guid="3D7A5E14-4C92-4E8B-8C70-1A0D92E5F301">
+        <RegistryValue Root="HKCU"
+                       Key="Software\Gix\Install"
+                       Name="CoreInstalled"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <File Id="GixExe" Source="$(var.StagingDir)\gix.exe" />
+        <File Id="GitAiCommitExe" Source="$(var.StagingDir)\git-ai-commit.exe" />
+        <File Id="GixGuiExe" Source="$(var.StagingDir)\gix-gui.exe" />
+        <File Id="GixIco" Source="$(var.StagingDir)\gix.ico" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- 组件 2：开始菜单快捷方式 -->
+    <ComponentGroup Id="StartMenuComponents" Directory="AppStartMenuDir">
+      <Component Id="GixStartMenuShortcut" Guid="6F18B9C2-2D4E-4A31-9E5A-4B2C78D1E902">
+        <RegistryValue Root="HKCU"
+                       Key="Software\Gix\Install"
+                       Name="StartMenuShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <Shortcut Id="StartMenuGixGui"
+                  Name="Gix Git 助手"
+                  Description="打开 Gix AI Git 桌面面板（支持 AI 提交 / Pull / Push / 大模型冲突解决）"
+                  Target="[INSTALLFOLDER]gix-gui.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="GixAppIcon.ico" />
+        <RemoveFolder Id="RemoveStartMenuDir" Directory="AppStartMenuDir" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- 组件 3：Windows 资源管理器单入口右键菜单（无二级菜单，卸载时 MSI 自动事务清理） -->
+    <ComponentGroup Id="ContextMenuComponents" Directory="INSTALLFOLDER">
+      <Component Id="GixContextMenu" Guid="9A43D1E0-7B68-4F29-A5E1-8C3B9D0F2403">
+        <RegistryValue Root="HKCU"
+                       Key="Software\Gix\Install"
+                       Name="ContextMenuInstalled"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+
+        <!-- 文件夹内部空白处右键 -->
+        <RegistryKey Root="HKCU" Key="Software\Classes\Directory\Background\shell\Gix">
+          <RegistryValue Type="string" Value="Gix Git 助手" />
+          <RegistryValue Name="MUIVerb" Type="string" Value="Gix Git 助手" />
+          <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]gix.ico" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]gix-gui.exe&quot; --dir &quot;%V&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+
+        <!-- 直接右键文件夹图标 -->
+        <RegistryKey Root="HKCU" Key="Software\Classes\Directory\shell\Gix">
+          <RegistryValue Type="string" Value="Gix Git 助手" />
+          <RegistryValue Name="MUIVerb" Type="string" Value="Gix Git 助手" />
+          <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]gix.ico" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]gix-gui.exe&quot; --dir &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <!-- 组件 4：当前用户 PATH 环境变量（卸载时 MSI 自动移除） -->
+    <ComponentGroup Id="PathComponents" Directory="INSTALLFOLDER">
+      <Component Id="GixUserPath" Guid="C81E6F52-5A03-49B7-8D24-7F9A3C1E6504">
+        <RegistryValue Root="HKCU"
+                       Key="Software\Gix\Install"
+                       Name="PathInstalled"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <Environment Id="GixPathEnv"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="no" />
+      </Component>
+    </ComponentGroup>
+  </Package>
+</Wix>

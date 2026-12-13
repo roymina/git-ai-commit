@@ -155,6 +155,7 @@ func Commit(message string, noVerify bool) (string, error) {
 	}
 
 	cmd := exec.Command("git", args...)
+	configureHiddenCmd(cmd)
 	cmd.Stdin = strings.NewReader(message)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
@@ -216,6 +217,7 @@ func recentCommits(n int) []string {
 func runGit(args ...string) (string, error) {
 	fullArgs := append([]string{"-c", "core.quotepath=false"}, args...)
 	cmd := exec.Command("git", fullArgs...)
+	configureHiddenCmd(cmd)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf

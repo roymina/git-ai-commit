@@ -4,11 +4,14 @@
 *.dll
 *.so
 *.dylib
+*.msi
 /bin/
 /dist/
+/installer/staging/
 /git-ai-commit
 /gac
 /gic
+/gix
 
 # Local config override (may contain API keys)
 .git-ai-commit.json

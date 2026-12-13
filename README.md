@@ -1,24 +1,44 @@
-# git-ai-commit (`gic`)
+# Gix (`git-ai-commit`)
 
-面向 Windows 的 Git 提交信息生成工具，使用 Go 标准库编写，无第三方依赖。
+面向 Windows 的 **AI 增强型 Git 桌面面板与命令行工具**，完全基于 Go 1.19 标准库编写，无第三方依赖。
 
-在任意 Git 仓库目录下运行 `gic`，工具会读取当前仓库的变更内容，调用你配置的 OpenAI 兼容大模型接口，生成符合 [Conventional Commits](https://www.conventionalcommits.org/) 规范的 Commit Message。生成后可以直接提交、重新生成、按反馈重写、用本地编辑器修改或复制到剪贴板。
+既可以像 **TortoiseGit** 一样在任意 Git 文件夹内通过 **Windows 右键菜单单入口「Gix Git 助手」** 直接唤出一体化图形界面（无黑框、无二级菜单），也可以在终端使用 `gix` 完成快捷操作，集成 **AI Commit 生成、Git Pull、Git Push、大模型智能合并冲突解决** 与可视化配置。
 
 ## 功能特点
 
-- **自由配置模型后端**：`Base URL`、`API Key` 和 `Model` 均支持自定义，兼容 OpenAI、DeepSeek、通义千问（DashScope）、硅基流动、OpenRouter、OneAPI / NewAPI、本地 Ollama 与 LM Studio 等 OpenAI Chat Completions 协议接口。本地地址（`localhost` / `127.0.0.1`）允许不填 API Key。
-- **自动检测 Git 变更**：在仓库根目录或任意子目录下都能运行；读取暂存区 diff、文件变更状态、统计摘要和最近 5 条提交记录作为上下文。暂存区为空但工作区有未暂存改动时，交互模式会列出变动文件并询问是否直接 `git add -A`。
-- **大 diff 处理**：默认跳过常见锁文件与压缩产物（`package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`go.sum`、`Cargo.lock`、`*.min.js`、`*.min.css`、`*.map`、`*.svg`）的正文 diff，同时保留 `--stat` 摘要；超出长度上限时按 UTF-8 字符边界截断。
-- **贴合 Windows 环境**：编译为单个 `.exe`；提交时通过 `git commit -F -` 传入 UTF-8 内容，避免命令行引号转义和中文乱码；剪贴板复制调用 Windows 原生 `CF_UNICODETEXT` 接口；安装后支持 `gic`、`git-ai-commit` 和 `git ai-commit` 三种调用方式。
-- **结果清洗与容错**：自动剥离推理模型的 `<think>...</think>` 标签与外层 Markdown 代码块；遇到不支持自定义 `temperature` 参数的模型时会自动重试。
+- **一键右键唤出集成桌面面板**：免管理员权限注册单个右键入口「Gix Git 助手」（支持文件夹空白处右键和文件夹图标右键），点击直达集成面板；检测到仓库存在合并冲突时自动聚焦「AI 冲突解决」视图。
+- **大模型智能冲突解决（核心亮点）**：
+  - 自动检测 `merge` / `rebase` / `cherry-pick` 与手动冲突，识别文本冲突（2-way & 3-way diff3）、删除/修改冲突（`DU`/`UD`）与二进制文件冲突。
+  - 自动采集 `Base` / `Ours` / `Theirs` 三方版本、周边代码上下文与双方提交记录；小/中型文件整文件综合分析，超大文件自动切换逐 Hunk 精准回填，不破坏无关代码。
+  - 提供 **AI 中文解决思路说明、并排对比编辑、彩色 Diff 预览、三方原文对照、自然语言多轮重写、一键恢复原冲突、残留冲突标记安全拦截、保持原文件 CRLF/LF 行尾风格**，全部解决后直接引导完成合并提交或 `rebase --continue`。
+- **Pull / Push 实时流式同步与智能联动**：
+  - 支持合并拉取、变基拉取（`--rebase`）、仅快进（`--ff-only`）、关联上游（`-u`）、安全强推（`--force-with-lease`）与实时进度日志流。
+  - `pull` 遇冲突自动弹出醒目横幅一键进入 AI 冲突解决；`push` 因远端领先被拒绝（`non-fast-forward`）时提供一键「先拉取并重试推送」。
+- **AI Conventional Commits 生成**：自由配置 OpenAI 兼容接口（OpenAI、DeepSeek、通义千问、硅基流动、Ollama 等），支持文件勾选暂存/取消暂存、彩色 Diff 预览、按反馈重写、单行模式与「提交并推送」。
+- **零依赖轻量架构**：无 Node 构建链、无外部 Go 依赖；编译输出 `gix.exe`（CLI）与无控制台黑框的 `gix-gui.exe`（基于本地回环 HTTP/SSE + `go:embed` 前端 + Edge `--app` 独立桌面窗口，关闭窗口自动优雅退出）。
 
 ## 环境要求
 
-- Windows 10 / 11
+- Windows 10 / 11（内置 Microsoft Edge 或已安装 Chrome）
 - [Git for Windows](https://git-scm.com/download/win)（需在 `PATH` 中）
 - [Go](https://go.dev/dl/) 1.19 及以上（仅源码编译时需要）
 
-## 安装
+## 安装与注册右键菜单
+
+### 方式一：使用 MSI 图形化安装包（推荐）
+
+本项目内置基于 **WiX Toolset v4** 的标准 Windows 安装包工程，生成的 `.msi` 采用每用户（`perUser`）免管理员权限安装，内置简体中文安装向导，可自定义安装目录并勾选「Windows 右键菜单」与「用户 PATH 环境变量」，通过 Windows 控制面板卸载时自动事务清理所有文件、右键菜单和环境变量。
+
+构建 `.msi` 安装包：
+
+```powershell
+.\scripts\build-msi.ps1 -Version 0.2.0
+# 输出: .\dist\Gix-0.2.0-x64.msi
+```
+
+双击 `dist\Gix-0.2.0-x64.msi` 按向导完成安装即可（新版本可直接平滑覆盖升级）。
+
+### 方式二：使用 PowerShell 脚本从源码一键安装
 
 克隆仓库并在项目根目录打开 PowerShell：
 
@@ -28,173 +48,106 @@ cd git-ai-commit
 .\scripts\install.ps1
 ```
 
-安装脚本会完成两件事：
-1. 编译生成 `git-ai-commit.exe` 和默认缩写 `gic.exe` 到 `%LOCALAPPDATA%\Programs\git-ai-commit`。
-2. 将该目录写入当前用户的 `PATH` 环境变量。
+安装脚本会自动完成：
+1. 编译 `git-ai-commit.exe`、默认短命令 `gix.exe` 以及无黑框桌面程序 `gix-gui.exe` 到 `%LOCALAPPDATA%\Programs\git-ai-commit`。
+2. 将安装目录加入当前用户的 `PATH` 环境变量。
+3. 免管理员权限在当前用户注册表（`HKCU`）中注册单个右键菜单入口 **「Gix Git 助手」**（并生成专属图标 `gix.ico`）。
 
-重新打开一个终端窗口后，即可在任意 Git 仓库目录下运行 `gic`、`git-ai-commit` 或 `git ai-commit`。
+> **Windows 11 右键菜单提示**：免管理员权限的 `HKCU` 注册表菜单在 Windows 10 中直接显示在一级菜单，在 Windows 11 中默认显示在 **Shift + 右键** 或 **右键 → 显示更多选项** 中。
 
-如需指定其他缩写名称（例如同时安装 `gic` 和 `gac`）：
-
-```powershell
-.\scripts\install.ps1 -Aliases @("gic", "gac")
-```
-
-如果只想在当前目录编译而不安装到 `PATH`：
+常用安装脚本参数：
 
 ```powershell
-go build -trimpath -ldflags "-s -w" -o .\bin\git-ai-commit.exe .\cmd\git-ai-commit
+# 同时保留 gix 和旧名称 gic
+.\scripts\install.ps1 -Aliases @("gix", "gic")
+
+# 仅安装程序，不注册右键菜单
+.\scripts\install.ps1 -NoContextMenu
+
+# 卸载右键菜单
+.\scripts\install.ps1 -UninstallMenu
 ```
 
-## 配置大模型
-
-### 交互式配置向导
+仅在当前目录编译而不安装：
 
 ```powershell
-gic config init
+go build -trimpath -ldflags "-s -w" -o .\bin\gix.exe .\cmd\git-ai-commit
+go build -trimpath -ldflags "-s -w -H=windowsgui" -o .\bin\gix-gui.exe .\cmd\gix-gui
 ```
 
-按提示依次填写 `Base URL`、`API Key`、`Model` 和默认语言（`zh` 或 `en`）。配置会保存到 `%APPDATA%\git-ai-commit\config.json`，保存后可直接测试连通性。
+## 图形界面使用方式
 
-### 常见服务商配置示例
+1. 在任意 Git 项目文件夹内空白处或文件夹图标上右键（Win11 按 `Shift + 右键`），点击 **「Gix Git 助手」**；或在终端中运行 `gix ui`。
+2. 弹出的一体化面板集成全部功能：
+   - **顶部快捷栏**：实时查看仓库名、分支、`↑领先 ↓落后` 状态与冲突警报，支持一键快速 Pull / Push / 刷新。
+   - **AI 提交**：勾选暂存/取消暂存文件、查看彩色 Diff、调用大模型生成/重写 Commit Message、执行提交或提交并推送。
+   - **拉取 / 推送**：按策略执行 Pull/Push，查看流式日志与待推/待拉提交预览，遇冲突或被拒自动联动引导。
+   - **AI 冲突解决**：单文件或批量调用大模型解决冲突，查看中文合并理由与并排/Diff/三方对照，支持对话微调、选择 Ours/Theirs、恢复原冲突及一键收尾提交/继续变基。
+   - **设置**：可视化配置大模型（含 DeepSeek / OpenAI / 通义千问 / 硅基流动 / Ollama 快捷预设）、测试连通性，以及一键安装/卸载 Windows 右键菜单。
+
+## 终端命令行 (`gix`) 使用方式
 
 ```powershell
-# DeepSeek
-gic config set base-url https://api.deepseek.com/v1
-gic config set api-key sk-你的密钥
-gic config set model deepseek-chat
+# 默认终端 AI Commit 交互流程（保留全部原有参数）
+gix
+gix -a
+gix -a -y
+gix --print
 
-# OpenAI
-gic config set base-url https://api.openai.com/v1
-gic config set api-key sk-你的密钥
-gic config set model gpt-4o-mini
+# 从终端直接唤起一体化图形界面
+gix ui
 
-# 阿里云百炼 / 通义千问（OpenAI 兼容模式）
-gic config set base-url https://dashscope.aliyuncs.com/compatible-mode/v1
-gic config set api-key sk-你的密钥
-gic config set model qwen-plus
+# 终端流式 Pull（遇合并冲突自动引导进入 AI 冲突解决）
+gix pull
+gix pull --rebase
 
-# 硅基流动 (SiliconFlow)
-gic config set base-url https://api.siliconflow.cn/v1
-gic config set api-key sk-你的密钥
-gic config set model Qwen/Qwen2.5-Coder-32B-Instruct
+# 终端流式 Push（远端领先被拒时交互引导先 pull + AI 解决冲突 + 重推）
+gix push
 
-# 本地 Ollama（localhost 无需 API Key）
-gic config set base-url http://localhost:11434/v1
-gic config set api-key ""
-gic config set model qwen2.5-coder:7b
+# 终端交互式调用大模型解决当前仓库合并冲突（支持 -y 自动应用，或 --gui 打开图形界面）
+gix resolve
+gix resolve -y
+gix resolve --gui
+
+# 管理 Windows 右键菜单
+gix menu install
+gix menu status
+gix menu uninstall
+
+# 大模型配置管理
+gix config init
+gix config show
+gix config test
+gix config set base-url https://api.deepseek.com/v1
+gix config set api-key sk-你的密钥
+gix config set model deepseek-chat
 ```
-
-查看当前生效配置与测试连通性：
-
-```powershell
-gic config show
-gic config test
-```
-
-### 配置项说明
-
-可通过 `gic config set <key> <value>` 修改以下配置项：
-
-| 配置项 | 说明 | 默认值 |
-| --- | --- | --- |
-| `base-url` | OpenAI 兼容接口基础地址（通常含 `/v1`） | `https://api.openai.com/v1` |
-| `api-key` | 接口访问密钥（本地服务可留空） | 空 |
-| `model` | 模型名称 | `gpt-4o-mini` |
-| `lang` | Commit Message 语言（`zh` / `en`） | `zh` |
-| `one-line` | 是否仅输出单行标题（`true` / `false`） | `false` |
-| `max-diff` | 发送给模型的最大 diff 字符数 | `12000` |
-| `timeout` | HTTP 请求超时秒数 | `60` |
-| `temperature` | 采样温度（`0` ~ `2`） | `0.3` |
-| `extra-prompt` | 附加在系统提示词末尾的自定义规范 | 空 |
 
 ### 配置优先级
 
 优先级从高到低依次为：
-
 1. **命令行参数**：`--base-url`、`--api-key`、`--model`、`--lang`、`--max-diff`、`--timeout`、`-1/--one-line`
-2. **环境变量**：
-   - `GIT_AI_COMMIT_BASE_URL`（回退 `OPENAI_BASE_URL`、`OPENAI_API_BASE`）
-   - `GIT_AI_COMMIT_API_KEY`（回退 `OPENAI_API_KEY`）
-   - `GIT_AI_COMMIT_MODEL`（回退 `OPENAI_MODEL`）
-   - `GIT_AI_COMMIT_LANG`、`GIT_AI_COMMIT_MAX_DIFF`、`GIT_AI_COMMIT_TIMEOUT`
-3. **项目级配置**：仓库根目录下的 `.git-ai-commit.json`（可选，适合按仓库覆盖语言、模型或团队规范）
-4. **用户级配置**：`%APPDATA%\git-ai-commit\config.json`（可通过 `GIT_AI_COMMIT_CONFIG` 环境变量指定路径）
+2. **环境变量**：`GIT_AI_COMMIT_BASE_URL` / `OPENAI_BASE_URL`、`GIT_AI_COMMIT_API_KEY` / `OPENAI_API_KEY`、`GIT_AI_COMMIT_MODEL` / `OPENAI_MODEL`、`GIT_AI_COMMIT_LANG`
+3. **项目级配置**：仓库根目录下的 `.git-ai-commit.json`
+4. **用户级配置**：`%APPDATA%\git-ai-commit\config.json`（与 GUI 设置页完全共用）
 5. **内置默认值**
-
-## 使用方式
-
-进入任意 Git 仓库目录后运行：
-
-```powershell
-# 默认交互模式：检查暂存区（若为空则询问是否一键暂存），生成后确认操作
-gic
-
-# 自动执行 git add -A 后生成
-gic -a
-
-# 生成后跳过确认直接 git commit
-gic -a -y
-
-# 仅打印生成的 commit message 到标准输出，不提交（适合脚本或管道）
-gic --print
-
-# 临时切换英文输出
-gic --lang en
-
-# 只生成单行标题，并补充背景提示
-gic -1 -m "关联 Issue #42，修复并发超时"
-
-# 强制指定提交类型，同时复制到 Windows 剪贴板
-gic -t fix -c
-
-# 临时换用其他接口和模型执行一次
-gic --base-url http://localhost:11434/v1 --model qwen2.5-coder:7b
-```
-
-### 命令行参数一览
-
-| 参数 | 说明 |
-| --- | --- |
-| `-a`, `--all` | 先执行 `git add -A` 暂存全部变动 |
-| `-p`, `--print` | 仅输出 Commit Message 到标准输出，不进入交互或提交 |
-| `-y`, `--yes` | 跳过交互确认，直接执行 `git commit` |
-| `-c`, `--copy` | 自动复制到 Windows 剪贴板 |
-| `-1`, `--one-line` | 仅生成单行标题，不生成正文 body |
-| `-l`, `--lang <zh\|en>` | 覆盖输出语言 |
-| `-m`, `--hint <文本>` | 补充修改背景、Issue 编号等提示 |
-| `-t`, `--type <类型>` | 强制指定 Conventional Commit type（如 `feat`、`fix`、`refactor`） |
-| `--base-url <URL>` | 临时覆盖 Base URL |
-| `--api-key <KEY>` | 临时覆盖 API Key |
-| `--model <NAME>` | 临时覆盖模型名称 |
-| `--max-diff <N>` | 临时覆盖最大 diff 字符数 |
-| `--timeout <秒>` | 临时覆盖请求超时秒数 |
-| `--no-verify` | 提交时向 `git commit` 透传 `--no-verify` |
-| `-v`, `--version` | 显示版本号 |
-| `-h`, `--help` | 显示帮助信息 |
-
-### 交互模式快捷操作
-
-生成结果展示后，可输入对应按键继续：
-
-- `Enter` / `y`：执行 `git commit` 提交
-- `r`：重新生成一版
-- `f`：输入修改意见（如“更简短一点”“强调修复了空指针”），让模型按要求重写
-- `e`：打开本地编辑器手动修改（依次查找 `GIT_EDITOR`、`VISUAL`、`EDITOR`、`git core.editor`，默认 `notepad.exe`）
-- `c`：复制到 Windows 剪贴板并退出，不执行提交
-- `q`：取消退出
 
 ## 项目结构
 
 ```text
 git-ai-commit/
-├── cmd/git-ai-commit/   # CLI 入口、参数解析与交互流程
+├── cmd/
+│   ├── git-ai-commit/   # gix CLI 入口（AI Commit / ui / pull / push / resolve / menu / config）
+│   └── gix-gui/         # 无控制台黑框桌面 GUI 启动器
 ├── internal/
 │   ├── config/          # 配置加载、优先级合并与校验
-│   ├── gitutil/         # Git 仓库状态检测、diff 采集与安全提交
-│   ├── llm/             # OpenAI 兼容客户端、输出清洗与提示词构造
+│   ├── conflict/        # 2-way/3-way 冲突解析、LCS Diff、大模型解决编排与安全回写
+│   ├── gitutil/         # 目录隔离 Repo、无黑框子进程、流式 Pull/Push 与 3-Way Blob 读取
+│   ├── gui/             # 本地回环 HTTP/SSE 服务、Edge --app 启动器与 go:embed 前端工作台
+│   ├── llm/             # OpenAI 兼容客户端、Commit 与 Conflict Prompt 及响应解析
+│   ├── shellmenu/       # Windows HKCU 单入口右键菜单注册与内置 ICO 图标生成
 │   └── ui/              # Windows 控制台颜色、剪贴板、加载动画与外部编辑器
-├── scripts/install.ps1  # Windows 编译与 PATH 安装脚本
+├── scripts/install.ps1  # Windows 编译、PATH 配置与右键菜单一键安装脚本
 └── go.mod
 ```
 

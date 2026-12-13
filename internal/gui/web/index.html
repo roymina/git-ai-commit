@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gix Git 助手</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+  <script>window.__GIX_BOOT__ = __GIX_BOOT_JSON__;</script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部常驻仓库与快捷操作栏 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-badge" title="Gix Git AI 助手">G</div>
+        <div class="repo-meta">
+          <div class="repo-title-row">
+            <span id="repo-name" class="repo-name">正在加载仓库...</span>
+            <span id="branch-pill" class="pill pill-branch hidden"></span>
+            <span id="sync-pill" class="pill pill-sync hidden"></span>
+            <button id="conflict-alert-pill" class="pill pill-danger hidden" title="点击立即解决合并冲突"></button>
+          </div>
+          <div id="repo-path" class="repo-path"></div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="quick-pull-btn" class="btn btn-secondary btn-sm" title="快速拉取远端更新 (git pull)">↓ 拉取 Pull</button>
+        <button id="quick-push-btn" class="btn btn-secondary btn-sm" title="快速推送本地提交 (git push)">↑ 推送 Push</button>
+        <button id="refresh-btn" class="btn btn-ghost btn-sm" title="刷新仓库状态">↻ 刷新</button>
+      </div>
+    </header>
+
+    <div class="app-body">
+      <!-- 左侧主导航栏 -->
+      <aside class="sidebar">
+        <nav class="nav-list">
+          <button class="nav-item active" data-view="commit">
+            <span class="nav-icon">✦</span>
+            <span class="nav-text">AI 提交</span>
+            <span id="badge-changes" class="nav-badge hidden">0</span>
+          </button>
+          <button class="nav-item" data-view="sync">
+            <span class="nav-icon">⇅</span>
+            <span class="nav-text">拉取 / 推送</span>
+            <span id="badge-sync" class="nav-badge hidden"></span>
+          </button>
+          <button class="nav-item" data-view="resolve">
+            <span class="nav-icon">⚡</span>
+            <span class="nav-text">AI 冲突解决</span>
+            <span id="badge-conflicts" class="nav-badge nav-badge-danger hidden">0</span>
+          </button>
+          <button class="nav-item" data-view="settings">
+            <span class="nav-icon">⚙</span>
+            <span class="nav-text">设置</span>
+          </button>
+        </nav>
+        <div class="sidebar-footer">
+          <div id="model-indicator" class="model-indicator" title="当前生效的大模型">模型: --</div>
+          <div id="version-indicator" class="version-indicator">Gix</div>
+        </div>
+      </aside>
+
+      <!-- 主工作区 -->
+      <main class="main-stage">
+        <!-- 非 Git 仓库提示 -->
+        <section id="non-repo-banner" class="empty-card hidden">
+          <div class="empty-icon">📂</div>
+          <h2>当前目录不是 Git 仓库</h2>
+          <p id="non-repo-msg" class="muted"></p>
+          <p class="muted">请在 Git 项目文件夹内右键点击「Gix Git 助手」，或切换到「设置」页配置大模型与右键菜单。</p>
+          <div class="btn-row">
+            <button id="non-repo-refresh" class="btn btn-secondary">重新检测</button>
+            <button id="non-repo-settings" class="btn btn-primary">打开设置</button>
+          </div>
+        </section>
+
+        <!-- 视图 1: AI 提交 -->
+        <section id="view-commit" class="view active">
+          <div class="commit-grid">
+            <!-- 左列：变更文件列表 -->
+            <div class="panel file-panel">
+              <div class="panel-header">
+                <span class="panel-title">变更文件</span>
+                <div class="panel-actions">
+                  <button id="btn-stage-all" class="btn btn-xs btn-secondary">全部暂存</button>
+                  <button id="btn-unstage-all" class="btn btn-xs btn-ghost">取消暂存</button>
+                </div>
+              </div>
+              <div class="file-list-scroll">
+                <div class="file-group">
+                  <div class="file-group-title">已暂存 (<span id="staged-count">0</span>)</div>
+                  <div id="staged-list" class="file-list"></div>
+                </div>
+                <div class="file-group">
+                  <div class="file-group-title">未暂存 / 未跟踪 (<span id="unstaged-count">0</span>)</div>
+                  <div id="unstaged-list" class="file-list"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 中列：Diff 预览 -->
+            <div class="panel diff-panel">
+              <div class="panel-header">
+                <span id="commit-diff-title" class="panel-title mono">选择文件查看代码差异</span>
+                <span id="commit-diff-tag" class="tag hidden"></span>
+              </div>
+              <div id="commit-diff-body" class="diff-viewer empty-state">点击左侧任意变更文件即可预览彩色 Diff</div>
+            </div>
+
+            <!-- 右列：AI Commit 助手 -->
+            <div class="panel ai-commit-panel">
+              <div class="panel-header">
+                <span class="panel-title">AI Commit 助手</span>
+                <span id="commit-token-info" class="muted-xs"></span>
+              </div>
+              <div class="ai-commit-body">
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>输出语言</span>
+                    <select id="commit-lang">
+                      <option value="zh">简体中文 (zh)</option>
+                      <option value="en">English (en)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>指定类型</span>
+                    <select id="commit-type">
+                      <option value="">自动判断</option>
+                      <option value="feat">feat (新功能)</option>
+                      <option value="fix">fix (修复)</option>
+                      <option value="refactor">refactor (重构)</option>
+                      <option value="docs">docs (文档)</option>
+                      <option value="style">style (样式)</option>
+                      <option value="perf">perf (性能)</option>
+                      <option value="test">test (测试)</option>
+                      <option value="chore">chore (杂项)</option>
+                      <option value="build">build (构建)</option>
+                      <option value="ci">ci (CI/CD)</option>
+                    </select>
+                  </label>
+                </div>
+
+                <label class="field">
+                  <span>补充背景提示（可选）</span>
+                  <input id="commit-hint" type="text" placeholder="如：关联 Issue #42，修复超时重试逻辑" />
+                </label>
+
+                <div class="check-row">
+                  <label class="checkbox-label">
+                    <input id="commit-oneline" type="checkbox" />
+                    <span>仅生成单行标题</span>
+                  </label>
+                  <label class="checkbox-label">
+                    <input id="commit-noverify" type="checkbox" />
+                    <span>跳过 Git Hook (--no-verify)</span>
+                  </label>
+                </div>
+
+                <button id="btn-ai-commit" class="btn btn-primary btn-block">✨ 调用大模型生成 Commit Message</button>
+
+                <label class="field flex-grow-field">
+                  <span>Commit Message（可直接编辑）</span>
+                  <textarea id="commit-message" placeholder="点击上方按钮由 AI 自动生成，或手动输入提交信息..."></textarea>
+                </label>
+
+                <div class="feedback-bar">
+                  <input id="commit-feedback" type="text" placeholder="按要求重写，例如：更精简一点 / 强调修复了空指针" />
+                  <button id="btn-commit-rewrite" class="btn btn-secondary btn-sm">重写</button>
+                </div>
+
+                <div class="commit-submit-row">
+                  <button id="btn-commit-only" class="btn btn-success flex-1">✔ 仅提交 (Commit)</button>
+                  <button id="btn-commit-push" class="btn btn-primary flex-1">✔ 提交并推送</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 视图 2: 拉取 / 推送 -->
+        <section id="view-sync" class="view">
+          <div class="sync-layout">
+            <!-- 智能联动横幅 -->
+            <div id="sync-conflict-banner" class="alert-banner alert-danger hidden">
+              <div>
+                <strong id="sync-conflict-title">拉取过程中检测到合并冲突！</strong>
+                <div id="sync-conflict-files" class="muted-xs"></div>
+              </div>
+              <button id="btn-goto-resolve" class="btn btn-danger">⚡ 立即使用 AI 解决冲突</button>
+            </div>
+
+            <div id="sync-rejected-banner" class="alert-banner alert-warn hidden">
+              <div>
+                <strong>远端存在新提交，推送被拒绝（non-fast-forward）</strong>
+                <div class="muted-xs">可先拉取远端更新；如无冲突将自动重新推送，若有冲突将直接进入 AI 冲突解决。</div>
+              </div>
+              <button id="btn-pull-then-push" class="btn btn-primary">↻ 先拉取并重试推送</button>
+            </div>
+
+            <div class="sync-cards">
+              <!-- Pull 卡片 -->
+              <div class="panel sync-card">
+                <div class="panel-header">
+                  <span class="panel-title">↓ 拉取更新 (Git Pull)</span>
+                  <span id="behind-tag" class="tag">落后 0</span>
+                </div>
+                <div class="card-body">
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>远端 Remote</span>
+                      <select id="pull-remote"></select>
+                    </label>
+                    <label class="field">
+                      <span>分支（留空用当前追踪分支）</span>
+                      <input id="pull-branch" type="text" placeholder="默认上游分支" />
+                    </label>
+                  </div>
+                  <label class="field">
+                    <span>拉取合并策略</span>
+                    <select id="pull-mode">
+                      <option value="merge">默认合并 (git pull)</option>
+                      <option value="rebase">变基拉取 (git pull --rebase)</option>
+                      <option value="ff-only">仅快进 (git pull --ff-only)</option>
+                    </select>
+                  </label>
+                  <button id="btn-run-pull" class="btn btn-primary btn-block">↓ 执行拉取 (Pull)</button>
+                </div>
+              </div>
+
+              <!-- Push 卡片 -->
+              <div class="panel sync-card">
+                <div class="panel-header">
+                  <span class="panel-title">↑ 推送提交 (Git Push)</span>
+                  <span id="ahead-tag" class="tag">领先 0</span>
+                </div>
+                <div class="card-body">
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>远端 Remote</span>
+                      <select id="push-remote"></select>
+                    </label>
+                    <label class="field">
+                      <span>分支（留空用当前分支）</span>
+                      <input id="push-branch" type="text" placeholder="默认当前分支" />
+                    </label>
+                  </div>
+                  <div class="check-row">
+                    <label class="checkbox-label">
+                      <input id="push-set-upstream" type="checkbox" />
+                      <span>关联上游 (-u)</span>
+                    </label>
+                    <label class="checkbox-label">
+                      <input id="push-force-lease" type="checkbox" />
+                      <span>安全强推 (--force-with-lease)</span>
+                    </label>
+                    <label class="checkbox-label">
+                      <input id="push-tags" type="checkbox" />
+                      <span>推送标签 (--tags)</span>
+                    </label>
+                  </div>
+                  <button id="btn-run-push" class="btn btn-success btn-block">↑ 执行推送 (Push)</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="sync-bottom">
+              <!-- 实时流式终端输出 -->
+              <div class="panel terminal-panel">
+                <div class="panel-header">
+                  <span class="panel-title">Git 实时执行日志</span>
+                  <div class="panel-actions">
+                    <button id="btn-cancel-git" class="btn btn-xs btn-danger hidden">■ 取消任务</button>
+                    <button id="btn-clear-log" class="btn btn-xs btn-ghost">清空</button>
+                  </div>
+                </div>
+                <pre id="git-log-output" class="terminal-output">就绪。点击上方 Pull 或 Push 即可实时查看 Git 执行进度...</pre>
+              </div>
+
+              <!-- 待推送 / 最近提交 -->
+              <div class="panel commits-preview-panel">
+                <div class="panel-header">
+                  <span class="panel-title">分支提交概览</span>
+                </div>
+                <div id="sync-commits-list" class="commits-list"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 视图 3: AI 冲突解决 -->
+        <section id="view-resolve" class="view">
+          <div class="resolve-layout">
+            <!-- 顶部冲突状态栏 -->
+            <div class="resolve-toolbar panel">
+              <div class="resolve-summary">
+                <span id="resolve-op-badge" class="pill pill-danger">无冲突</span>
+                <span id="resolve-progress-text" class="resolve-progress">正在检测冲突状态...</span>
+                <span id="resolve-heads-info" class="muted-xs"></span>
+              </div>
+              <div class="panel-actions">
+                <button id="btn-ai-resolve-all" class="btn btn-primary btn-sm">🤖 AI 批量解决全部</button>
+                <button id="btn-conflict-continue" class="btn btn-success btn-sm hidden">✔ 完成合并 / 继续</button>
+                <button id="btn-conflict-abort" class="btn btn-danger btn-sm hidden">✕ 中止操作 (Abort)</button>
+              </div>
+            </div>
+
+            <!-- 全部解决后的收尾面板 -->
+            <div id="resolve-finish-card" class="alert-banner alert-success hidden">
+              <div class="finish-left">
+                <strong id="resolve-finish-title">🎉 所有冲突文件已解决并暂存！</strong>
+                <div id="resolve-finish-desc" class="muted-xs">你可以直接完成合并提交，或让 AI 根据合并内容生成提交说明。</div>
+                <div id="resolve-merge-msg-box" class="merge-msg-row hidden">
+                  <input id="resolve-merge-msg" type="text" placeholder="留空将使用 Git 默认合并提交信息，也可点击右侧 AI 生成" />
+                  <button id="btn-ai-merge-msg" class="btn btn-secondary btn-sm">✨ AI 生成合并信息</button>
+                </div>
+              </div>
+              <button id="btn-finish-operation" class="btn btn-success">✔ 完成合并提交</button>
+            </div>
+
+            <!-- 空冲突状态 -->
+            <div id="resolve-empty" class="empty-card hidden">
+              <div class="empty-icon">✅</div>
+              <h2>当前仓库没有未解决的冲突</h2>
+              <p class="muted">当 Pull、Merge、Rebase 或 Cherry-pick 出现合并冲突时，这里会自动列出冲突文件并提供大模型一键智能解决。</p>
+            </div>
+
+            <!-- 冲突解决主工作区 -->
+            <div id="resolve-workspace" class="resolve-grid hidden">
+              <!-- 左侧冲突文件清单 -->
+              <div class="panel conflict-list-panel">
+                <div class="panel-header">
+                  <span class="panel-title">冲突文件清单</span>
+                </div>
+                <div id="conflict-file-list" class="file-list"></div>
+              </div>
+
+              <!-- 右侧单文件解决台 -->
+              <div class="panel conflict-editor-panel">
+                <div class="panel-header conflict-file-header">
+                  <div class="conflict-file-title-wrap">
+                    <span id="active-conflict-path" class="panel-title mono">--</span>
+                    <span id="active-conflict-meta" class="tag"></span>
+                  </div>
+                  <div class="panel-actions">
+                    <button id="btn-ai-resolve-one" class="btn btn-primary btn-sm">✨ AI 解决此文件</button>
+                    <button id="btn-side-ours" class="btn btn-secondary btn-xs" title="全部采用本地当前分支版本">采用本地 (Ours)</button>
+                    <button id="btn-side-theirs" class="btn btn-secondary btn-xs" title="全部采用传入/远端版本">采用远端 (Theirs)</button>
+                    <button id="btn-restore-conflict" class="btn btn-ghost btn-xs" title="恢复最初未修改的冲突内容">恢复原冲突</button>
+                    <button id="btn-apply-conflict" class="btn btn-success btn-sm">✔ 应用并标记已解决</button>
+                  </div>
+                </div>
+
+                <!-- 特殊冲突提示（二进制 / DU / UD） -->
+                <div id="special-conflict-card" class="special-conflict-card hidden">
+                  <h3 id="special-conflict-title"></h3>
+                  <p id="special-conflict-desc" class="muted"></p>
+                  <div class="btn-row">
+                    <button id="btn-special-ours" class="btn btn-secondary">采用本地版本 (Ours)</button>
+                    <button id="btn-special-theirs" class="btn btn-secondary">采用远端版本 (Theirs)</button>
+                    <button id="btn-special-delete" class="btn btn-danger">删除该文件</button>
+                  </div>
+                </div>
+
+                <!-- 文本冲突解决主区 -->
+                <div id="text-conflict-area" class="text-conflict-area">
+                  <!-- AI 说明与告警 -->
+                  <div id="ai-explain-box" class="ai-explain-box hidden">
+                    <div class="ai-explain-head">
+                      <span>🤖 AI 合并思路说明</span>
+                      <span id="ai-resolve-stats" class="muted-xs"></span>
+                    </div>
+                    <div id="ai-explain-text" class="ai-explain-text"></div>
+                    <div id="ai-warning-text" class="ai-warning-text hidden"></div>
+                  </div>
+
+                  <!-- 对比模式切换 -->
+                  <div class="subtabs">
+                    <button class="subtab active" data-mode="split">并排对比（原冲突 / 合并结果）</button>
+                    <button class="subtab" data-mode="diff">差异预览 (Diff)</button>
+                    <button class="subtab" data-mode="threeway">三方原文 (Ours / Base / Theirs)</button>
+                    <span id="marker-check-pill" class="pill pill-warn hidden">⚠ 仍有残留冲突标记</span>
+                  </div>
+
+                  <!-- 模式 A：并排对比 -->
+                  <div id="mode-split" class="compare-mode active">
+                    <div class="split-pane">
+                      <div class="pane-label">原始冲突内容（高亮标记块）</div>
+                      <div id="conflict-raw-view" class="code-view"></div>
+                    </div>
+                    <div class="split-pane">
+                      <div class="pane-label">合并结果（AI 生成后可直接微调编辑）</div>
+                      <textarea id="conflict-resolved-editor" class="code-editor" spellcheck="false" placeholder="点击「✨ AI 解决此文件」生成智能合并结果，或直接在此手动编辑..."></textarea>
+                    </div>
+                  </div>
+
+                  <!-- 模式 B：Diff 预览 -->
+                  <div id="mode-diff" class="compare-mode">
+                    <div id="conflict-diff-view" class="diff-viewer"></div>
+                  </div>
+
+                  <!-- 模式 C：三方原文 -->
+                  <div id="mode-threeway" class="compare-mode">
+                    <div class="threeway-grid">
+                      <div class="split-pane">
+                        <div class="pane-label">本地版本 (Ours)</div>
+                        <pre id="threeway-ours" class="code-view"></pre>
+                      </div>
+                      <div class="split-pane">
+                        <div class="pane-label">共同祖先 (Base)</div>
+                        <pre id="threeway-base" class="code-view"></pre>
+                      </div>
+                      <div class="split-pane">
+                        <div class="pane-label">传入版本 (Theirs)</div>
+                        <pre id="threeway-theirs" class="code-view"></pre>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- 多轮对话微调栏 -->
+                  <div class="conflict-feedback-bar">
+                    <input id="conflict-feedback-input" type="text" placeholder="向大模型提出微调指令，例如：保留本地的超时配置，但采用远端的错误重试逻辑..." />
+                    <button id="btn-conflict-rewrite" class="btn btn-primary btn-sm">↻ 按要求重新合并</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 视图 4: 设置与右键菜单 -->
+        <section id="view-settings" class="view">
+          <div class="settings-grid">
+            <!-- 大模型配置 -->
+            <div class="panel settings-card">
+              <div class="panel-header">
+                <span class="panel-title">大模型 API 配置（OpenAI 兼容协议）</span>
+                <span id="config-path-hint" class="muted-xs mono"></span>
+              </div>
+              <div class="card-body">
+                <div class="preset-row">
+                  <span class="muted-xs">快速预设：</span>
+                  <button class="btn btn-xs btn-ghost preset-btn" data-url="https://api.deepseek.com/v1" data-model="deepseek-chat">DeepSeek</button>
+                  <button class="btn btn-xs btn-ghost preset-btn" data-url="https://api.openai.com/v1" data-model="gpt-4o-mini">OpenAI</button>
+                  <button class="btn btn-xs btn-ghost preset-btn" data-url="https://dashscope.aliyuncs.com/compatible-mode/v1" data-model="qwen-plus">通义千问</button>
+                  <button class="btn btn-xs btn-ghost preset-btn" data-url="https://api.siliconflow.cn/v1" data-model="Qwen/Qwen2.5-Coder-32B-Instruct">硅基流动</button>
+                  <button class="btn btn-xs btn-ghost preset-btn" data-url="http://localhost:11434/v1" data-model="qwen2.5-coder:7b">本地 Ollama</button>
+                </div>
+
+                <label class="field">
+                  <span>Base URL</span>
+                  <input id="cfg-base-url" type="text" placeholder="https://api.deepseek.com/v1" />
+                </label>
+
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>API Key <span id="cfg-key-mask" class="muted-xs"></span></span>
+                    <input id="cfg-api-key" type="password" placeholder="留空表示保持当前密钥不变，输入 - 清空" />
+                  </label>
+                  <label class="field">
+                    <span>模型名称 (Model)</span>
+                    <input id="cfg-model" type="text" placeholder="deepseek-chat / gpt-4o-mini" />
+                  </label>
+                </div>
+
+                <div class="form-row-4">
+                  <label class="field">
+                    <span>默认语言</span>
+                    <select id="cfg-lang">
+                      <option value="zh">简体中文 (zh)</option>
+                      <option value="en">English (en)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>最大 Diff 字符</span>
+                    <input id="cfg-max-diff" type="number" min="500" step="1000" />
+                  </label>
+                  <label class="field">
+                    <span>超时（秒）</span>
+                    <input id="cfg-timeout" type="number" min="5" step="5" />
+                  </label>
+                  <label class="field">
+                    <span>Temperature</span>
+                    <input id="cfg-temp" type="number" min="0" max="2" step="0.1" />
+                  </label>
+                </div>
+
+                <label class="checkbox-label">
+                  <input id="cfg-oneline" type="checkbox" />
+                  <span>默认仅生成单行 Commit 标题</span>
+                </label>
+
+                <label class="field">
+                  <span>附加系统提示词 (Extra Prompt)</span>
+                  <textarea id="cfg-extra-prompt" rows="3" placeholder="可选：添加团队代码规范、Commit 要求或冲突合并偏好..."></textarea>
+                </label>
+
+                <div class="btn-row">
+                  <button id="btn-save-config" class="btn btn-primary">💾 保存配置</button>
+                  <button id="btn-test-config" class="btn btn-secondary">⚡ 测试模型连通性</button>
+                </div>
+                <div id="config-test-result" class="test-result hidden"></div>
+              </div>
+            </div>
+
+            <!-- Windows 右键菜单集成 -->
+            <div class="panel settings-card">
+              <div class="panel-header">
+                <span class="panel-title">Windows 资源管理器右键菜单</span>
+                <span id="menu-status-pill" class="pill">检测中...</span>
+              </div>
+              <div class="card-body">
+                <p class="muted">在资源管理器中右键文件夹空白处或文件夹图标，点击单个入口「<strong>Gix Git 助手</strong>」即可直接唤出本集成面板（无二级菜单，免管理员权限）。</p>
+                <div id="menu-detail-box" class="info-box mono"></div>
+                <p id="menu-hint-text" class="muted-xs"></p>
+                <div class="btn-row">
+                  <button id="btn-menu-install" class="btn btn-primary">安装 / 更新右键菜单</button>
+                  <button id="btn-menu-uninstall" class="btn btn-danger">卸载右键菜单</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 全局 Toast 通知 -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

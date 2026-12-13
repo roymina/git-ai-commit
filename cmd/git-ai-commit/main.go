@@ -18,8 +18,8 @@ import (
 	"git-ai-commit/internal/ui"
 )
 
-// Version 可在编译时通过 -ldflags "-X main.Version=v1.0.0" 覆盖。
-var Version = "0.1.0"
+// Version 可在编译时通过 -ldflags "-X main.Version=v0.2.0" 覆盖。
+var Version = "0.2.0"
 
 type runFlags struct {
 	stageAll   bool
@@ -51,10 +51,20 @@ func main() {
 func run(args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "ui", "gui":
+			return runUICommand(args[1:])
+		case "pull":
+			return runPullCommand(args[1:])
+		case "push":
+			return runPushCommand(args[1:])
+		case "resolve", "conflict":
+			return runResolveCommand(args[1:])
+		case "menu", "context-menu":
+			return runMenuCommand(args[1:])
 		case "config":
 			return runConfigCommand(args[1:])
 		case "version":
-			fmt.Printf("git-ai-commit %s\n", Version)
+			fmt.Printf("gix (git-ai-commit) %s\n", Version)
 			return nil
 		case "help":
 			printMainHelp()
@@ -70,7 +80,7 @@ func run(args []string) error {
 		return err
 	}
 	if opts.showVer {
-		fmt.Printf("git-ai-commit %s\n", Version)
+		fmt.Printf("gix (git-ai-commit) %s\n", Version)
 		return nil
 	}
 
@@ -644,16 +654,19 @@ func promptLine(r *bufio.Reader, w io.Writer, prompt string) (string, error) {
 }
 
 func printMainHelp() {
-	fmt.Printf(`git-ai-commit %s — 连接 OpenAI 兼容大模型，自动生成标准 Git Commit Message（Conventional Commits）
+	fmt.Printf(`gix (git-ai-commit) %s — Windows AI Git 桌面面板与命令行助手（AI 提交 / Pull / Push / 大模型智能冲突解决）
 
 用法:
-  git-ai-commit [参数]                 在 Git 仓库目录内分析变更并交互式生成/提交
-  gic [参数]                           安装脚本默认创建的短命令缩写
-  git ai-commit [参数]                 安装到 PATH 后也可直接作为 Git 子命令调用
-  git-ai-commit config <子命令>        管理大模型配置（init / show / set / path / test）
-  git-ai-commit version                显示版本号
+  gix [参数]                           终端内分析暂存区变更并交互式 AI 生成/提交
+  gix ui [--dir 路径]                  直接打开 Gix 集成图形面板（也可在文件夹右键点击「Gix Git 助手」）
+  gix pull [git pull 参数]             流式执行 git pull，遇合并冲突自动引导大模型解决
+  gix push [git push 参数]             流式执行 git push，远端领先被拒时一键联动 pull + 解决冲突 + 重推
+  gix resolve [文件...]                终端交互式调用大模型解决当前仓库合并冲突（支持 -y / --gui）
+  gix menu <install|uninstall|status>  管理 Windows 资源管理器单入口右键菜单「Gix Git 助手」
+  gix config <子命令>                  管理大模型配置（init / show / set / path / test）
+  gix version                          显示版本号
 
-常用参数:
+AI 提交常用参数:
   -a, --all                自动执行 git add -A 暂存所有改动后再生成
   -p, --print              仅生成并打印 commit message 到标准输出，不执行提交
   -y, --yes                跳过交互确认，直接执行 git commit
@@ -678,9 +691,10 @@ func printMainHelp() {
   GIT_AI_COMMIT_LANG
 
 快速开始:
-  1. 交互式初始化配置:   git-ai-commit config init
-  2. 在 Git 仓库中运行:  git-ai-commit
-  3. 一键暂存并生成:     git-ai-commit -a
+  1. 安装并注册右键菜单:  .\scripts\install.ps1
+  2. 初始化大模型配置:    gix config init  （或在图形面板「设置」页配置）
+  3. 唤出图形界面:       文件夹内右键「Gix Git 助手」或终端运行 gix ui
+  4. 终端快捷 AI 提交:    gix -a
 `, Version)
 }
 
