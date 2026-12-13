@@ -1192,7 +1192,7 @@ input::placeholder, textarea::placeholder {
 }
 
 .composer-textarea {
-  height: 112px;
+  height: 144px;
   resize: none;
   font-family: var(--font-mono);
   font-size: 12px;
