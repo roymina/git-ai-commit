@@ -434,3 +434,173 @@ func TestGUIServerUnityFlow(t *testing.T) {
 		t.Fatalf("工作区文件未写入合并结果: %s", string(disk))
 	}
 }
+
+func TestGUIServerPerFileConflictAndUndoFlow(t *testing.T) {
+	if !gitutil.IsGitAvailable() {
+		t.Skip("系统未安装 git")
+	}
+
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	writeF := func(rel string, data []byte) {
+		t.Helper()
+		p := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runGit("init")
+	runGit("config", "user.name", "Tester")
+	runGit("config", "user.email", "tester@example.com")
+
+	writeF("a.txt", []byte("a=base\n"))
+	writeF("b.txt", []byte("b=base\n"))
+	writeF("del.txt", []byte("del=base\n"))
+	writeF("img.bin", []byte{0x00, 0x01, 0x02})
+	runGit("add", "-A")
+	runGit("commit", "-m", "init")
+
+	runGit("checkout", "-b", "feat/multi")
+	writeF("a.txt", []byte("a=theirs\n"))
+	writeF("b.txt", []byte("b=theirs\n"))
+	writeF("del.txt", []byte("del=theirs\n"))
+	writeF("img.bin", []byte{0x00, 0x09, 0x08})
+	runGit("add", "-A")
+	runGit("commit", "-m", "theirs changes")
+
+	runGit("checkout", "-")
+	writeF("a.txt", []byte("a=ours\n"))
+	writeF("b.txt", []byte("b=ours\n"))
+	runGit("rm", "del.txt")
+	writeF("img.bin", []byte{0x00, 0x04, 0x05})
+	runGit("add", "-A")
+	runGit("commit", "-m", "ours changes")
+
+	mergeCmd := exec.Command("git", "merge", "feat/multi")
+	mergeCmd.Dir = repoDir
+	_ = mergeCmd.Run()
+
+	srv, err := NewServer(Options{Dir: repoDir, Version: "test", NoAutoExit: true})
+	if err != nil {
+		t.Fatalf("NewServer 失败: %v", err)
+	}
+	h := srv.Handler()
+
+	callAPI := func(method, path string, body interface{}) *httptest.ResponseRecorder {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("X-Gix-Token", srv.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	type conflictsResp struct {
+		Files    []conflict.ConflictFile  `json:"files"`
+		Resolved []ResolvedConflictRecord `json:"resolved"`
+	}
+	getConflicts := func() conflictsResp {
+		t.Helper()
+		rec := callAPI(http.MethodGet, "/api/conflicts", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/api/conflicts 失败: %d %s", rec.Code, rec.Body.String())
+		}
+		var out conflictsResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1. 初始应有 4 个未解决冲突、0 个已解决
+	initState := getConflicts()
+	if len(initState.Files) != 4 || len(initState.Resolved) != 0 {
+		t.Fatalf("初始冲突数量异常: files=%d resolved=%d", len(initState.Files), len(initState.Resolved))
+	}
+
+	// 2. 使用 /api/conflicts/batch-side 逐文件混合选择策略：a.txt->ours, b.txt->theirs, img.bin->ours
+	batchRec := callAPI(http.MethodPost, "/api/conflicts/batch-side", map[string]interface{}{
+		"items": []map[string]string{
+			{"path": "a.txt", "side": "ours"},
+			{"path": "b.txt", "side": "theirs"},
+			{"path": "img.bin", "side": "ours"},
+		},
+	})
+	if batchRec.Code != http.StatusOK {
+		t.Fatalf("/api/conflicts/batch-side 失败: %d %s", batchRec.Code, batchRec.Body.String())
+	}
+
+	afterBatch := getConflicts()
+	if len(afterBatch.Files) != 1 || afterBatch.Files[0].Path != "del.txt" {
+		t.Fatalf("批量选择后应只剩 del.txt，实际 %+v", afterBatch.Files)
+	}
+	if len(afterBatch.Resolved) != 3 {
+		t.Fatalf("期望 3 条已解决记录，实际 %+v", afterBatch.Resolved)
+	}
+
+	// 校验磁盘内容与策略一致
+	aDisk, _ := os.ReadFile(filepath.Join(repoDir, "a.txt"))
+	bDisk, _ := os.ReadFile(filepath.Join(repoDir, "b.txt"))
+	if strings.TrimSpace(string(aDisk)) != "a=ours" || strings.TrimSpace(string(bDisk)) != "b=theirs" {
+		t.Fatalf("文件内容与所选版本不符: a=%q b=%q", string(aDisk), string(bDisk))
+	}
+
+	// 3. 撤销 b.txt，验证其精准恢复为未解决冲突，并改选 ours
+	undoRec := callAPI(http.MethodPost, "/api/conflicts/restore", map[string]string{"path": "b.txt"})
+	if undoRec.Code != http.StatusOK {
+		t.Fatalf("撤销 b.txt 失败: %d %s", undoRec.Code, undoRec.Body.String())
+	}
+	afterUndo := getConflicts()
+	if len(afterUndo.Files) != 2 || len(afterUndo.Resolved) != 2 {
+		t.Fatalf("撤销后应为 2 未解决 / 2 已解决，实际 files=%d resolved=%d", len(afterUndo.Files), len(afterUndo.Resolved))
+	}
+
+	// 4. 测试批量撤销全部已解决文件
+	batchUndoRec := callAPI(http.MethodPost, "/api/conflicts/batch-restore", map[string]interface{}{"paths": []string{}})
+	if batchUndoRec.Code != http.StatusOK {
+		t.Fatalf("批量撤销失败: %d %s", batchUndoRec.Code, batchUndoRec.Body.String())
+	}
+	afterBatchUndo := getConflicts()
+	if len(afterBatchUndo.Files) != 4 || len(afterBatchUndo.Resolved) != 0 {
+		t.Fatalf("全部撤销后应回到 4 未解决 / 0 已解决，实际 files=%d resolved=%d", len(afterBatchUndo.Files), len(afterBatchUndo.Resolved))
+	}
+
+	// 5. 全部使用 batch-side 解决（全部保留 theirs），然后完成合并提交并确认会话已清空
+	finalBatch := callAPI(http.MethodPost, "/api/conflicts/batch-side", map[string]interface{}{
+		"paths": []string{"a.txt", "b.txt", "del.txt", "img.bin"},
+		"side":  "theirs",
+	})
+	if finalBatch.Code != http.StatusOK {
+		t.Fatalf("最终批量选择失败: %d %s", finalBatch.Code, finalBatch.Body.String())
+	}
+	beforeCont := getConflicts()
+	if len(beforeCont.Files) != 0 || len(beforeCont.Resolved) != 4 {
+		t.Fatalf("收尾前应为 0 未解决 / 4 已解决，实际 files=%d resolved=%d", len(beforeCont.Files), len(beforeCont.Resolved))
+	}
+
+	contRec := callAPI(http.MethodPost, "/api/conflicts/continue", map[string]string{"commit_message": "merge: per-file choices"})
+	if contRec.Code != http.StatusOK {
+		t.Fatalf("完成合并失败: %d %s", contRec.Code, contRec.Body.String())
+	}
+	afterCont := getConflicts()
+	if len(afterCont.Files) != 0 || len(afterCont.Resolved) != 0 {
+		t.Fatalf("合并完成后应清空会话记录，实际 files=%d resolved=%d", len(afterCont.Files), len(afterCont.Resolved))
+	}
+}

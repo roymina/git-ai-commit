@@ -427,7 +427,7 @@
                 <div id="sync-conflict-files" class="meta-text mono"></div>
               </div>
             </div>
-            <button id="btn-goto-resolve" class="btn btn-danger btn-sm" type="button">前往 AI 解决</button>
+            <button id="btn-goto-resolve" class="btn btn-danger btn-sm" type="button">查看冲突列表</button>
           </div>
 
           <div id="sync-rejected-banner" class="banner banner-warn hidden">
@@ -626,140 +626,215 @@
 
           <!-- 冲突解决主工作区 -->
           <div id="resolve-workspace" class="resolve-split hidden">
-            <!-- 左侧冲突文件清单 -->
+            <!-- 左侧逐文件冲突决策侧栏（TortoiseGit 风格清单 + 批量选择 + 已解决可撤销） -->
             <aside class="conflict-sidebar">
-              <div class="pane-head">
-                <span class="pane-title">冲突文件</span>
+              <div class="pane-head conflict-sidebar-head">
+                <label class="checkbox-label conflict-select-all-wrap" title="全选 / 取消全选当前未解决文件">
+                  <input id="conflict-select-all" type="checkbox" />
+                  <span class="pane-title">冲突文件</span>
+                </label>
+                <span id="conflict-sidebar-counts" class="count-muted">0</span>
               </div>
-              <div id="conflict-file-list" class="file-list conflict-list"></div>
+
+              <!-- 筛选输入框 -->
+              <div class="conflict-filter-box">
+                <div class="search-input-wrap">
+                  <svg class="ic ic-muted"><use href="#ic-search"></use></svg>
+                  <input id="conflict-filter-input" type="text" placeholder="筛选冲突文件路径..." autocomplete="off" />
+                </div>
+              </div>
+
+              <!-- 勾选批量操作栏 -->
+              <div id="conflict-batch-bar" class="conflict-batch-bar">
+                <div class="conflict-batch-info">
+                  <span id="conflict-selected-count" class="meta-text">勾选文件可批量选版本</span>
+                </div>
+                <div class="conflict-batch-actions">
+                  <button id="btn-batch-ours" class="mini-act-btn" type="button" disabled title="对勾选文件批量采用本地版本 (Ours)">保留本地</button>
+                  <button id="btn-batch-theirs" class="mini-act-btn" type="button" disabled title="对勾选文件批量采用传入版本 (Theirs)">保留传入</button>
+                  <button id="btn-batch-ai" class="mini-act-btn mini-act-accent" type="button" disabled title="对勾选的文本冲突文件批量生成 AI 合并方案">AI 合并</button>
+                  <button id="btn-batch-unity" class="mini-act-btn mini-act-unity hidden" type="button" disabled title="对勾选的 Unity 资产执行 UnityYAMLMerge">Unity</button>
+                  <button id="btn-batch-delete" class="mini-act-btn mini-act-danger hidden" type="button" disabled title="删除勾选的冲突文件">删除</button>
+                </div>
+              </div>
+
+              <!-- 冲突清单主体（未解决 + 已解决可撤销） -->
+              <div class="conflict-list-scroll">
+                <div id="conflict-unresolved-group" class="file-group">
+                  <div class="file-group-label">
+                    <span>未解决</span>
+                    <span id="conflict-unresolved-count" class="count-muted">0</span>
+                    <span class="conflict-group-tip">支持右键菜单</span>
+                  </div>
+                  <div id="conflict-file-list" class="file-list conflict-list"></div>
+                </div>
+
+                <div id="conflict-resolved-group" class="file-group hidden">
+                  <div class="file-group-label conflict-resolved-head">
+                    <div class="pane-head-left">
+                      <span>已解决</span>
+                      <span id="conflict-resolved-count" class="count-muted">0</span>
+                    </div>
+                    <button id="btn-undo-all-resolved" class="link-btn" type="button" title="撤销全部已解决文件，恢复为未合并冲突态">全部撤销</button>
+                  </div>
+                  <div id="conflict-resolved-list" class="file-list conflict-list"></div>
+                </div>
+              </div>
             </aside>
 
             <!-- 右侧合并台 -->
             <section class="conflict-workbench">
-              <!-- 单行整合式工具栏 -->
-              <div class="pane-head conflict-head">
-                <div class="conflict-head-left">
-                  <span id="active-conflict-path" class="diff-file-path mono">--</span>
-                  <span id="active-unity-tag" class="micro-tag tag-unity hidden"></span>
-                  <span id="active-conflict-meta" class="micro-tag"></span>
-                  <span id="marker-check-pill" class="micro-tag tag-warn hidden">含残留冲突标记</span>
+              <!-- 全部已解决时的右侧引导占位（仍可从左侧点击撤销重选） -->
+              <div id="resolved-all-placeholder" class="resolved-all-placeholder hidden">
+                <div class="empty-box">
+                  <div class="empty-glyph empty-glyph-ok">
+                    <svg class="ic ic-lg"><use href="#ic-check"></use></svg>
+                  </div>
+                  <h2>全部冲突文件已处理</h2>
+                  <p class="empty-sub">可以在上方直接完成合并提交 / 继续变基；如需更改某个文件的保留版本，请点击左侧「已解决」列表中对应文件的「撤销」。</p>
                 </div>
+              </div>
 
-                <div class="seg-tabs seg-tabs-sm" role="tablist" aria-label="对比模式">
-                  <button class="seg-tab subtab active" data-mode="split" type="button">并排</button>
-                  <button class="seg-tab subtab" data-mode="diff" type="button">差异</button>
-                  <button class="seg-tab subtab" data-mode="threeway" type="button">三方</button>
-                </div>
+              <div id="conflict-workbench-active" class="conflict-workbench-active">
+                <!-- 单行整合式工具栏 -->
+                <div class="pane-head conflict-head">
+                  <div class="conflict-head-left">
+                    <span id="active-conflict-path" class="diff-file-path mono">--</span>
+                    <span id="active-unity-tag" class="micro-tag tag-unity hidden"></span>
+                    <span id="active-conflict-meta" class="micro-tag"></span>
+                    <span id="marker-check-pill" class="micro-tag tag-warn hidden">含残留冲突标记</span>
+                  </div>
 
-                <div class="conflict-head-actions">
-                  <button id="btn-unity-resolve-one" class="btn btn-accent-soft btn-sm hidden" type="button" title="使用 UnityYAMLMerge 语义合并，无冲突将自动应用并暂存">
-                    <svg class="ic ic-sm"><use href="#ic-unity"></use></svg>
-                    <span class="btn-label">Unity 智能合并</span>
-                  </button>
-                  <button id="btn-ai-resolve-one" class="btn btn-accent-soft btn-sm" type="button">
-                    <svg class="ic ic-sm"><use href="#ic-sparkles"></use></svg>
-                    <span class="btn-label">AI 解决</span>
-                  </button>
-                  <button id="btn-apply-conflict" class="btn btn-primary btn-sm" type="button">
-                    <span class="btn-label">应用</span>
-                  </button>
-                  <div class="popover-anchor">
-                    <button id="btn-conflict-more" class="icon-btn icon-btn-sm" type="button" aria-haspopup="menu" aria-expanded="false" title="更多冲突操作" aria-label="更多冲突操作">
-                      <svg class="ic ic-sm"><use href="#ic-more"></use></svg>
+                  <div class="seg-tabs seg-tabs-sm" role="tablist" aria-label="对比模式">
+                    <button class="seg-tab subtab active" data-mode="split" type="button">并排</button>
+                    <button class="seg-tab subtab" data-mode="diff" type="button">差异</button>
+                    <button class="seg-tab subtab" data-mode="threeway" type="button">三方</button>
+                  </div>
+
+                  <div class="conflict-head-actions">
+                    <button id="btn-bar-ours" class="btn btn-secondary btn-sm" type="button" title="采用本地分支版本 (Ours) 并标记已解决">
+                      <span class="btn-label">保留本地</span>
                     </button>
-                    <div id="conflict-more-menu" class="popover menu-popover hidden" role="menu">
-                      <button id="btn-side-ours" class="menu-item" type="button" role="menuitem">采用本地版本 (Ours)</button>
-                      <button id="btn-side-theirs" class="menu-item" type="button" role="menuitem">采用传入版本 (Theirs)</button>
-                      <div class="menu-divider"></div>
-                      <button id="btn-restore-conflict" class="menu-item" type="button" role="menuitem">
-                        <svg class="ic ic-sm"><use href="#ic-undo"></use></svg>
-                        <span>恢复原始冲突</span>
+                    <button id="btn-bar-theirs" class="btn btn-secondary btn-sm" type="button" title="采用传入分支版本 (Theirs) 并标记已解决">
+                      <span class="btn-label">保留传入</span>
+                    </button>
+                    <span class="toolbar-sep" aria-hidden="true"></span>
+                    <button id="btn-unity-resolve-one" class="btn btn-accent-soft btn-sm hidden" type="button" title="使用 UnityYAMLMerge 语义合并，无冲突将自动应用并暂存">
+                      <svg class="ic ic-sm"><use href="#ic-unity"></use></svg>
+                      <span class="btn-label">Unity 合并</span>
+                    </button>
+                    <button id="btn-ai-resolve-one" class="btn btn-accent-soft btn-sm" type="button">
+                      <svg class="ic ic-sm"><use href="#ic-sparkles"></use></svg>
+                      <span class="btn-label">AI 解决</span>
+                    </button>
+                    <button id="btn-apply-conflict" class="btn btn-primary btn-sm" type="button">
+                      <span class="btn-label">应用</span>
+                    </button>
+                    <div class="popover-anchor">
+                      <button id="btn-conflict-more" class="icon-btn icon-btn-sm" type="button" aria-haspopup="menu" aria-expanded="false" title="更多冲突操作" aria-label="更多冲突操作">
+                        <svg class="ic ic-sm"><use href="#ic-more"></use></svg>
                       </button>
+                      <div id="conflict-more-menu" class="popover menu-popover hidden" role="menu">
+                        <button id="btn-side-ours" class="menu-item" type="button" role="menuitem">采用本地版本 (Ours)</button>
+                        <button id="btn-side-theirs" class="menu-item" type="button" role="menuitem">采用传入版本 (Theirs)</button>
+                        <button id="btn-side-delete" class="menu-item text-danger" type="button" role="menuitem">删除此冲突文件</button>
+                        <div class="menu-divider"></div>
+                        <button id="btn-restore-conflict" class="menu-item" type="button" role="menuitem">
+                          <svg class="ic ic-sm"><use href="#ic-undo"></use></svg>
+                          <span>恢复原始冲突</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
-              </div>
 
-              <!-- 特殊冲突卡片（二进制 / DU / UD） -->
-              <div id="special-conflict-card" class="special-conflict-card hidden">
-                <h3 id="special-conflict-title"></h3>
-                <p id="special-conflict-desc" class="empty-sub"></p>
-                <div class="btn-row">
-                  <button id="btn-special-ours" class="btn btn-secondary btn-sm" type="button">保留本地 (Ours)</button>
-                  <button id="btn-special-theirs" class="btn btn-secondary btn-sm" type="button">保留传入 (Theirs)</button>
-                  <button id="btn-special-delete" class="btn btn-danger btn-sm" type="button">删除文件</button>
-                </div>
-              </div>
-
-              <!-- 文本冲突主区 -->
-              <div id="text-conflict-area" class="text-conflict-area">
-                <!-- Unity 语义冲突对象级说明条（按需显示） -->
-                <div id="unity-explain-box" class="unity-explain-bar hidden">
-                  <button id="btn-unity-explain-toggle" class="ai-explain-toggle" type="button" aria-expanded="true">
-                    <span class="micro-tag tag-unity">UnityYAMLMerge</span>
-                    <span id="unity-explain-summary" class="ai-explain-summary"></span>
-                    <svg class="ic ic-xs explain-chevron"><use href="#ic-chevron-down"></use></svg>
-                  </button>
-                  <div id="unity-explain-detail" class="unity-explain-detail">
-                    <pre id="unity-semantic-text" class="unity-semantic-pre hidden"></pre>
+                <!-- 特殊冲突卡片（二进制 / DU / UD） -->
+                <div id="special-conflict-card" class="special-conflict-card hidden">
+                  <h3 id="special-conflict-title"></h3>
+                  <p id="special-conflict-desc" class="empty-sub"></p>
+                  <div class="btn-row">
+                    <button id="btn-special-ours" class="btn btn-secondary btn-sm" type="button">保留本地 (Ours)</button>
+                    <button id="btn-special-theirs" class="btn btn-secondary btn-sm" type="button">保留传入 (Theirs)</button>
+                    <button id="btn-special-delete" class="btn btn-danger btn-sm" type="button">删除文件</button>
                   </div>
                 </div>
 
-                <!-- 可折叠 AI 说明条 -->
-                <div id="ai-explain-box" class="ai-explain-bar hidden">
-                  <button id="btn-explain-toggle" class="ai-explain-toggle" type="button" aria-expanded="false">
-                    <span class="ai-explain-title">合并思路</span>
-                    <span id="ai-explain-summary" class="ai-explain-summary"></span>
-                    <span id="ai-resolve-stats" class="meta-text"></span>
-                    <svg class="ic ic-xs explain-chevron"><use href="#ic-chevron-down"></use></svg>
-                  </button>
-                  <div id="ai-explain-detail" class="ai-explain-detail hidden">
-                    <div id="ai-explain-text" class="ai-explain-text"></div>
-                    <div id="ai-warning-text" class="ai-warning-text hidden"></div>
+                <!-- 文本冲突主区 -->
+                <div id="text-conflict-area" class="text-conflict-area">
+                  <!-- Unity 语义冲突对象级说明条（按需显示） -->
+                  <div id="unity-explain-box" class="unity-explain-bar hidden">
+                    <button id="btn-unity-explain-toggle" class="ai-explain-toggle" type="button" aria-expanded="true">
+                      <span class="micro-tag tag-unity">UnityYAMLMerge</span>
+                      <span id="unity-explain-summary" class="ai-explain-summary"></span>
+                      <svg class="ic ic-xs explain-chevron"><use href="#ic-chevron-down"></use></svg>
+                    </button>
+                    <div id="unity-explain-detail" class="unity-explain-detail">
+                      <pre id="unity-semantic-text" class="unity-semantic-pre hidden"></pre>
+                    </div>
                   </div>
-                </div>
 
-                <!-- 模式 A：并排对比 -->
-                <div id="mode-split" class="compare-mode active">
-                  <div class="split-pane">
-                    <div class="subpane-label">原始冲突</div>
-                    <div id="conflict-raw-view" class="code-view"></div>
+                  <!-- 可折叠 AI 说明条 -->
+                  <div id="ai-explain-box" class="ai-explain-bar hidden">
+                    <button id="btn-explain-toggle" class="ai-explain-toggle" type="button" aria-expanded="false">
+                      <span class="ai-explain-title">合并思路</span>
+                      <span id="ai-explain-summary" class="ai-explain-summary"></span>
+                      <span id="ai-resolve-stats" class="meta-text"></span>
+                      <svg class="ic ic-xs explain-chevron"><use href="#ic-chevron-down"></use></svg>
+                    </button>
+                    <div id="ai-explain-detail" class="ai-explain-detail hidden">
+                      <div id="ai-explain-text" class="ai-explain-text"></div>
+                      <div id="ai-warning-text" class="ai-warning-text hidden"></div>
+                    </div>
                   </div>
-                  <div class="split-pane">
-                    <div class="subpane-label">合并结果（可直接编辑）</div>
-                    <textarea id="conflict-resolved-editor" class="code-editor" spellcheck="false" placeholder="点击「AI 解决」生成合并方案，或直接编辑..."></textarea>
-                  </div>
-                </div>
 
-                <!-- 模式 B：Diff 预览 -->
-                <div id="mode-diff" class="compare-mode">
-                  <div id="conflict-diff-view" class="diff-viewer"></div>
-                </div>
-
-                <!-- 模式 C：三方原文 -->
-                <div id="mode-threeway" class="compare-mode">
-                  <div class="threeway-grid">
+                  <!-- 模式 A：并排对比 -->
+                  <div id="mode-split" class="compare-mode active">
                     <div class="split-pane">
-                      <div class="subpane-label">本地 (Ours)</div>
-                      <pre id="threeway-ours" class="code-view"></pre>
+                      <div class="subpane-label">原始冲突</div>
+                      <div id="conflict-raw-view" class="code-view"></div>
                     </div>
                     <div class="split-pane">
-                      <div class="subpane-label">共同祖先 (Base)</div>
-                      <pre id="threeway-base" class="code-view"></pre>
-                    </div>
-                    <div class="split-pane">
-                      <div class="subpane-label">传入 (Theirs)</div>
-                      <pre id="threeway-theirs" class="code-view"></pre>
+                      <div class="subpane-label">合并结果（可直接编辑）</div>
+                      <textarea id="conflict-resolved-editor" class="code-editor" spellcheck="false" placeholder="可直接使用上方「保留本地 / 保留传入」、点击「AI 解决」生成合并方案，或在此手动编辑..."></textarea>
                     </div>
                   </div>
-                </div>
 
-                <!-- 底部单行微调栏 -->
-                <div class="conflict-feedback-bar">
-                  <input id="conflict-feedback-input" type="text" placeholder="输入微调要求后按 Enter 重新合并..." />
-                  <button id="btn-conflict-rewrite" class="btn btn-secondary btn-sm" type="button">
-                    <span class="btn-label">重新合并</span>
-                  </button>
+                  <!-- 模式 B：Diff 预览 -->
+                  <div id="mode-diff" class="compare-mode">
+                    <div id="conflict-diff-view" class="diff-viewer"></div>
+                  </div>
+
+                  <!-- 模式 C：三方原文 -->
+                  <div id="mode-threeway" class="compare-mode">
+                    <div class="threeway-grid">
+                      <div class="split-pane">
+                        <div class="subpane-label subpane-label-between">
+                          <span>本地 (Ours)</span>
+                          <button id="btn-threeway-ours" class="link-btn" type="button">采用此版本</button>
+                        </div>
+                        <pre id="threeway-ours" class="code-view"></pre>
+                      </div>
+                      <div class="split-pane">
+                        <div class="subpane-label">共同祖先 (Base)</div>
+                        <pre id="threeway-base" class="code-view"></pre>
+                      </div>
+                      <div class="split-pane">
+                        <div class="subpane-label subpane-label-between">
+                          <span>传入 (Theirs)</span>
+                          <button id="btn-threeway-theirs" class="link-btn" type="button">采用此版本</button>
+                        </div>
+                        <pre id="threeway-theirs" class="code-view"></pre>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- 底部单行微调栏 -->
+                  <div class="conflict-feedback-bar">
+                    <input id="conflict-feedback-input" type="text" placeholder="输入微调要求后按 Enter 重新合并..." />
+                    <button id="btn-conflict-rewrite" class="btn btn-secondary btn-sm" type="button">
+                      <span class="btn-label">重新合并</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </section>
@@ -1052,6 +1127,9 @@
       </div>
     </div>
   </div>
+
+  <!-- 冲突文件右键菜单（TortoiseGit 风格） -->
+  <div id="conflict-context-menu" class="context-menu hidden" role="menu"></div>
 
   <!-- 全局 Toast -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>

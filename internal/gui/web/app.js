@@ -11,9 +11,12 @@
     branchScope: "all",
     branchQuery: "",
     conflicts: [],
+    resolvedConflicts: [],
     conflictMeta: null,
     activeConflictPath: "",
-    conflictDrafts: {}, // path -> { content, explanation, warning, stats, diff }
+    selectedConflictPaths: new Set(),
+    conflictFilter: "",
+    conflictDrafts: {}, // path -> { content, explanation, warning, stats, diff, source }
     compareMode: "split",
     streaming: false,
     configLoaded: false,
@@ -228,7 +231,16 @@
     { triggerId: "btn-conflict-more", panelId: "conflict-more-menu" },
   ];
 
+  function closeContextMenu() {
+    const menu = $("conflict-context-menu");
+    if (menu) {
+      menu.classList.add("hidden");
+      menu.innerHTML = "";
+    }
+  }
+
   function closeAllPopovers(exceptPanelId = "") {
+    closeContextMenu();
     for (const p of popovers) {
       if (p.panelId === exceptPanelId) continue;
       const panel = $(p.panelId);
@@ -1399,12 +1411,17 @@
     }
   }
 
-  // ---------------- 视图 3：冲突解决 ----------------
+  // ---------------- 视图 3：冲突解决（TortoiseGit 风格逐文件清单 + 对比工作台） ----------------
   async function loadConflicts() {
     try {
       const data = await api("/api/conflicts");
       state.conflicts = data.files || [];
+      state.resolvedConflicts = data.resolved || [];
       state.conflictMeta = data.meta || { operation: "none" };
+      const activePaths = new Set(state.conflicts.map((f) => f.path));
+      for (const p of Array.from(state.selectedConflictPaths)) {
+        if (!activePaths.has(p)) state.selectedConflictPaths.delete(p);
+      }
       if (data.unity) {
         state.unityStatus = data.unity;
         renderUnityUI();
@@ -1415,8 +1432,49 @@
     }
   }
 
+  function isSpecialConflict(f) {
+    return !!(f && (f.is_binary || (f.is_delete_mod && !(f.hunks || []).length)));
+  }
+
+  function conflictSideLabel(f, side) {
+    if (side === "ours") {
+      if (f && f.is_delete_mod && !f.has_ours) return "本地(删)";
+      return "本地";
+    }
+    if (side === "theirs") {
+      if (f && f.is_delete_mod && !f.has_theirs) return "传入(删)";
+      return "传入";
+    }
+    return "删除";
+  }
+
+  function strategyBadgeClass(strategy) {
+    switch (strategy) {
+      case "ours": return "micro-tag tag-accent";
+      case "theirs": return "micro-tag tag-success";
+      case "delete": return "micro-tag tag-danger";
+      case "unity": return "micro-tag tag-unity";
+      case "ai": return "micro-tag tag-accent";
+      default: return "micro-tag";
+    }
+  }
+
+  function getFilteredUnresolvedConflicts() {
+    const q = state.conflictFilter.trim().toLowerCase();
+    if (!q) return state.conflicts;
+    return state.conflicts.filter((f) => (f.path || "").toLowerCase().includes(q));
+  }
+
+  function getFilteredResolvedConflicts() {
+    const q = state.conflictFilter.trim().toLowerCase();
+    if (!q) return state.resolvedConflicts;
+    return state.resolvedConflicts.filter((f) => (f.path || "").toLowerCase().includes(q));
+  }
+
   function renderConflictWorkspace() {
+    closeContextMenu();
     const files = state.conflicts;
+    const resolved = state.resolvedConflicts;
     const meta = state.conflictMeta || { operation: "none" };
     const op = meta.operation || "none";
     const inOp = op !== "none" && op !== "manual";
@@ -1430,7 +1488,7 @@
     };
     const opBadge = $("resolve-op-badge");
     opBadge.textContent = opNames[op] || op;
-    opBadge.className = "micro-tag " + (files.length > 0 ? "tag-danger" : (inOp ? "tag-success" : ""));
+    opBadge.className = "micro-tag " + (files.length > 0 ? "tag-danger" : (inOp || resolved.length > 0 ? "tag-success" : ""));
 
     $("resolve-heads-info").textContent = [
       meta.ours_head ? `本地: ${meta.ours_head}` : "",
@@ -1440,21 +1498,21 @@
     $("btn-conflict-abort").classList.toggle("hidden", !inOp);
     $("btn-ai-resolve-all").classList.toggle("hidden", files.length === 0);
 
-    const unityFiles = files.filter((f) => f.is_unity_asset && !f.is_binary && !(f.is_delete_mod && !(f.hunks || []).length));
+    const unityFiles = files.filter((f) => f.is_unity_asset && !isSpecialConflict(f));
     const unityReady = isUnityReady();
     const unityBanner = $("unity-conflict-banner");
     if (unityFiles.length > 0 && state.unityStatus && state.unityStatus.is_unity_project) {
       unityBanner.classList.remove("hidden");
       if (unityReady) {
         unityBanner.className = "banner banner-success";
-        $("unity-conflict-banner-title").textContent = `检测到 ${unityFiles.length} 个 Unity 资产冲突（已自动启用 UnityYAMLMerge 流程）`;
-        $("unity-conflict-banner-desc").textContent = "点击「Unity 智能合并」或「智能批量解决」将优先使用 UnityYAMLMerge 语义合并，无冲突资产将自动应用并暂存。";
+        $("unity-conflict-banner-title").textContent = `检测到 ${unityFiles.length} 个 Unity 资产冲突（UnityYAMLMerge 已就绪）`;
+        $("unity-conflict-banner-desc").textContent = "可在下方列表逐文件选择保留本地/传入，或手动点击「Unity」按钮 / 右侧批量合并执行 UnityYAMLMerge（已合并资产支持一键撤销）。";
         $("btn-unity-banner-setup").classList.add("hidden");
         $("btn-unity-resolve-all").classList.remove("hidden");
       } else {
         unityBanner.className = "banner banner-warn";
-        $("unity-conflict-banner-title").textContent = `检测到 ${unityFiles.length} 个 Unity 资产冲突，但 UnityYAMLMerge 尚未配置就绪`;
-        $("unity-conflict-banner-desc").textContent = "直接按文本合并场景/预制件容易破坏对象引用，建议先配置 Unity 智能合并后再解决资产冲突。";
+        $("unity-conflict-banner-title").textContent = `检测到 ${unityFiles.length} 个 Unity 资产冲突，UnityYAMLMerge 尚未配置就绪`;
+        $("unity-conflict-banner-desc").textContent = "可在列表中逐文件选择保留本地/传入，或先配置 Unity 智能合并后再处理场景与预制件。";
         $("btn-unity-banner-setup").classList.remove("hidden");
         $("btn-unity-resolve-all").classList.add("hidden");
       }
@@ -1464,18 +1522,16 @@
 
     const resolveAllLabel = $("btn-ai-resolve-all").querySelector(".btn-label");
     if (resolveAllLabel && !$("btn-ai-resolve-all").disabled) {
-      const nextText = (unityReady && unityFiles.length > 0) ? "智能批量解决" : "AI 批量解决";
+      const nextText = (unityReady && unityFiles.length > 0) ? "智能批量解决" : "AI 批量生成";
       resolveAllLabel.textContent = nextText;
       resolveAllLabel.dataset.origText = nextText;
     }
 
-    if (files.length === 0 && inOp) {
-      $("resolve-progress-text").textContent = "所有冲突已解决，等待完成收尾";
-      $("resolve-empty").classList.add("hidden");
-      $("resolve-workspace").classList.add("hidden");
-      $("resolve-finish-card").classList.remove("hidden");
-      $("btn-conflict-continue").classList.remove("hidden");
-
+    // 顶部收尾横幅与完成按钮
+    const showFinish = files.length === 0 && inOp;
+    $("resolve-finish-card").classList.toggle("hidden", !showFinish);
+    $("btn-conflict-continue").classList.toggle("hidden", !showFinish);
+    if (showFinish) {
       const isMerge = op === "merge";
       $("resolve-merge-msg-box").classList.toggle("hidden", !isMerge);
       if (isMerge && !$("resolve-merge-msg").value && meta.merge_msg) {
@@ -1484,52 +1540,368 @@
       const finishLabel = isMerge ? "完成合并提交" : `继续 ${op}`;
       $("btn-finish-operation").querySelector(".btn-label").textContent = finishLabel;
       $("btn-conflict-continue").querySelector(".btn-label").textContent = finishLabel;
-      return;
     }
 
-    $("resolve-finish-card").classList.add("hidden");
-    $("btn-conflict-continue").classList.add("hidden");
-
-    if (files.length === 0) {
+    // 进度描述
+    if (files.length > 0 && resolved.length > 0) {
+      $("resolve-progress-text").textContent = `剩余 ${files.length} 个未解决 · 已解决 ${resolved.length} 个`;
+    } else if (files.length > 0) {
+      $("resolve-progress-text").textContent = `共 ${files.length} 个冲突文件，可逐文件选择保留版本或合并`;
+    } else if (showFinish) {
+      $("resolve-progress-text").textContent = resolved.length > 0
+        ? `所有冲突已解决（共 ${resolved.length} 个），等待完成收尾`
+        : "所有冲突已解决，等待完成收尾";
+    } else if (resolved.length > 0) {
+      $("resolve-progress-text").textContent = `已处理 ${resolved.length} 个冲突文件（支持撤销重选）`;
+    } else {
       $("resolve-progress-text").textContent = "工作区干净，无合并冲突";
-      $("resolve-empty").classList.remove("hidden");
+    }
+
+    // 完全无冲突且无会话已解决记录 -> 展示空态
+    if (files.length === 0 && resolved.length === 0) {
+      $("resolve-empty").classList.toggle("hidden", showFinish);
       $("resolve-workspace").classList.add("hidden");
       return;
     }
 
-    $("resolve-progress-text").textContent = `剩余 ${files.length} 个冲突文件`;
     $("resolve-empty").classList.add("hidden");
     $("resolve-workspace").classList.remove("hidden");
 
-    if (!files.some((f) => f.path === state.activeConflictPath)) {
+    if (files.length > 0 && !files.some((f) => f.path === state.activeConflictPath)) {
       state.activeConflictPath = files[0].path;
     }
 
+    renderConflictSidebar();
+
+    if (files.length === 0) {
+      $("resolved-all-placeholder").classList.remove("hidden");
+      $("conflict-workbench-active").classList.add("hidden");
+    } else {
+      $("resolved-all-placeholder").classList.add("hidden");
+      $("conflict-workbench-active").classList.remove("hidden");
+      renderActiveConflictFile();
+    }
+  }
+
+  function renderConflictSidebar() {
+    const allFiles = state.conflicts;
+    const allResolved = state.resolvedConflicts;
+    const visibleFiles = getFilteredUnresolvedConflicts();
+    const visibleResolved = getFilteredResolvedConflicts();
+    const unityReady = isUnityReady();
+
+    $("conflict-sidebar-counts").textContent = allResolved.length > 0
+      ? `${allFiles.length} 待处理 / ${allResolved.length} 已解决`
+      : String(allFiles.length);
+    $("conflict-unresolved-count").textContent = String(visibleFiles.length);
+    $("conflict-resolved-count").textContent = String(visibleResolved.length);
+
+    // 同步全选复选框
+    const selectAllEl = $("conflict-select-all");
+    const checkedVisible = visibleFiles.filter((f) => state.selectedConflictPaths.has(f.path)).length;
+    selectAllEl.disabled = visibleFiles.length === 0;
+    selectAllEl.checked = visibleFiles.length > 0 && checkedVisible === visibleFiles.length;
+    selectAllEl.indeterminate = checkedVisible > 0 && checkedVisible < visibleFiles.length;
+
+    // 同步批量操作条
+    const selectedObjs = allFiles.filter((f) => state.selectedConflictPaths.has(f.path));
+    const selectedCount = selectedObjs.length;
+    const batchBar = $("conflict-batch-bar");
+    batchBar.classList.toggle("has-selection", selectedCount > 0);
+    batchBar.classList.toggle("hidden", allFiles.length === 0);
+    $("conflict-selected-count").textContent = selectedCount > 0
+      ? `已勾选 ${selectedCount} 个文件`
+      : "勾选文件可批量选版本";
+
+    const hasAITargets = selectedObjs.some((f) => !isSpecialConflict(f));
+    const hasUnityTargets = unityReady && selectedObjs.some((f) => f.is_unity_asset && !isSpecialConflict(f));
+    const hasDeleteTargets = selectedObjs.some((f) => f.is_delete_mod);
+
+    $("btn-batch-ours").disabled = selectedCount === 0;
+    $("btn-batch-theirs").disabled = selectedCount === 0;
+    $("btn-batch-ai").disabled = !hasAITargets;
+    $("btn-batch-unity").classList.toggle("hidden", !hasUnityTargets);
+    $("btn-batch-unity").disabled = !hasUnityTargets;
+    $("btn-batch-delete").classList.toggle("hidden", !hasDeleteTargets);
+    $("btn-batch-delete").disabled = !hasDeleteTargets;
+
+    // 未解决分组
+    $("conflict-unresolved-group").classList.toggle("hidden", allFiles.length === 0);
     const listEl = $("conflict-file-list");
     listEl.innerHTML = "";
-    for (const f of files) {
+    if (allFiles.length > 0 && visibleFiles.length === 0) {
+      listEl.innerHTML = `<div class="file-empty-hint">没有匹配的未解决文件</div>`;
+    }
+    const meta = state.conflictMeta || {};
+    const oursTip = meta.ours_head ? `采用本地版本 (Ours): ${meta.ours_head}` : "采用本地版本 (Ours)";
+    const theirsTip = meta.theirs_head ? `采用传入版本 (Theirs): ${meta.theirs_head}` : "采用传入版本 (Theirs)";
+
+    for (const f of visibleFiles) {
       const draft = state.conflictDrafts[f.path];
-      const item = document.createElement("div");
-      item.className = "file-item" + (f.path === state.activeConflictPath ? " selected" : "");
+      const isSelected = f.path === state.activeConflictPath;
+      const isChecked = state.selectedConflictPaths.has(f.path);
+      const special = isSpecialConflict(f);
+
+      const card = document.createElement("div");
+      card.className = "conflict-card" + (isSelected ? " selected" : "") + (isChecked ? " checked" : "");
+
       let tagText = draft ? (draft.hasConflicts ? "待确认" : "已生成") : (f.is_binary ? "BIN" : (f.is_delete_mod ? f.status_code : `${(f.hunks || []).length}处`));
       let tagCls = draft ? (draft.hasConflicts ? "micro-tag tag-warn" : "micro-tag tag-accent") : "micro-tag";
       if (!draft && f.is_unity_asset && !f.is_binary) {
         tagText = f.unity_asset_kind === "scene" ? "Scene" : (f.unity_asset_kind === "prefab" ? "Prefab" : "Unity");
         tagCls = "micro-tag tag-unity";
       }
-      item.innerHTML = `
-        <span class="status-letter st-U">${escapeHtml(f.status_code)}</span>
-        <span class="file-item-name" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
-        <span class="${tagCls}">${escapeHtml(tagText)}</span>
-      `;
-      item.addEventListener("click", () => {
+
+      const { base, dir } = splitPathParts(f.path);
+      const topRow = document.createElement("div");
+      topRow.className = "conflict-card-top";
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = isChecked;
+      cb.title = "勾选以参与批量操作";
+      cb.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (cb.checked) state.selectedConflictPaths.add(f.path);
+        else state.selectedConflictPaths.delete(f.path);
+        renderConflictSidebar();
+      });
+
+      const statusSpan = document.createElement("span");
+      statusSpan.className = "status-letter st-U";
+      statusSpan.textContent = f.status_code;
+
+      const textWrap = document.createElement("div");
+      textWrap.className = "file-item-text";
+      textWrap.title = f.path;
+      textWrap.innerHTML = `<span class="file-item-base">${escapeHtml(base)}</span>` +
+        (dir ? `<span class="file-item-dir">${escapeHtml(dir)}</span>` : "");
+
+      const tagSpan = document.createElement("span");
+      tagSpan.className = tagCls;
+      tagSpan.textContent = tagText;
+
+      topRow.appendChild(cb);
+      topRow.appendChild(statusSpan);
+      topRow.appendChild(textWrap);
+      topRow.appendChild(tagSpan);
+
+      // 第二行：逐文件快捷版本选择按钮组
+      const actRow = document.createElement("div");
+      actRow.className = "conflict-card-actions";
+
+      const mkBtn = (label, cls, title, onClick) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = `mini-act-btn ${cls || ""}`.trim();
+        b.textContent = label;
+        b.title = title;
+        b.addEventListener("click", (e) => {
+          e.stopPropagation();
+          onClick(b);
+        });
+        return b;
+      };
+
+      actRow.appendChild(mkBtn(conflictSideLabel(f, "ours"), "", oursTip, () => handleSideStrategy("ours", f.path)));
+      actRow.appendChild(mkBtn(conflictSideLabel(f, "theirs"), "", theirsTip, () => handleSideStrategy("theirs", f.path)));
+
+      if (!special) {
+        if (f.is_unity_asset && unityReady) {
+          actRow.appendChild(mkBtn("Unity", "mini-act-unity", "使用 UnityYAMLMerge 语义合并此资产", (btn) => {
+            state.activeConflictPath = f.path;
+            handleUnityResolveOne(f.path, btn);
+          }));
+        }
+        actRow.appendChild(mkBtn("AI", "mini-act-accent", "使用大模型生成合并方案并在右侧审阅", (btn) => {
+          state.activeConflictPath = f.path;
+          renderConflictWorkspace();
+          handleResolveOne("", f.path, btn);
+        }));
+      }
+      if (f.is_delete_mod) {
+        actRow.appendChild(mkBtn("删除", "mini-act-danger", "删除此冲突文件并标记已解决", () => handleSideStrategy("delete", f.path)));
+      }
+
+      card.appendChild(topRow);
+      card.appendChild(actRow);
+
+      card.addEventListener("click", () => {
         state.activeConflictPath = f.path;
         renderConflictWorkspace();
       });
-      listEl.appendChild(item);
+      card.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const targetPaths = (state.selectedConflictPaths.has(f.path) && state.selectedConflictPaths.size > 1)
+          ? Array.from(state.selectedConflictPaths)
+          : [f.path];
+        openConflictContextMenu(e, { kind: "unresolved", paths: targetPaths, primary: f });
+      });
+
+      listEl.appendChild(card);
     }
 
-    renderActiveConflictFile();
+    // 已解决分组（可一键撤销重选）
+    const resolvedGroup = $("conflict-resolved-group");
+    resolvedGroup.classList.toggle("hidden", allResolved.length === 0);
+    const resListEl = $("conflict-resolved-list");
+    resListEl.innerHTML = "";
+    if (allResolved.length > 0 && visibleResolved.length === 0) {
+      resListEl.innerHTML = `<div class="file-empty-hint">没有匹配的已解决文件</div>`;
+    }
+    for (const rec of visibleResolved) {
+      const { base, dir } = splitPathParts(rec.path);
+      const row = document.createElement("div");
+      row.className = "conflict-resolved-item";
+      row.title = `${rec.path}（${rec.strategy_label}）`;
+
+      const icon = document.createElement("span");
+      icon.className = "conflict-resolved-icon";
+      icon.innerHTML = svgIcon("ic-check", "ic ic-xs");
+
+      const info = document.createElement("div");
+      info.className = "conflict-resolved-info";
+      info.innerHTML = `
+        <div class="conflict-resolved-path">
+          <span class="file-item-base">${escapeHtml(base)}</span>
+          ${dir ? `<span class="file-item-dir">${escapeHtml(dir)}</span>` : ""}
+        </div>
+        <div class="conflict-resolved-meta">
+          <span class="${strategyBadgeClass(rec.strategy)}">${escapeHtml(rec.strategy_label)}</span>
+          ${rec.resolved_at ? `<span class="meta-text">${escapeHtml(rec.resolved_at)}</span>` : ""}
+        </div>
+      `;
+
+      const undoBtn = document.createElement("button");
+      undoBtn.type = "button";
+      undoBtn.className = "mini-act-btn";
+      undoBtn.textContent = "撤销";
+      undoBtn.title = "撤销此次选择，精准恢复为未合并冲突状态以重新选择版本";
+      undoBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        handleUndoResolved(rec.path, undoBtn);
+      });
+
+      row.appendChild(icon);
+      row.appendChild(info);
+      row.appendChild(undoBtn);
+      row.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openConflictContextMenu(e, { kind: "resolved", paths: [rec.path], record: rec });
+      });
+      resListEl.appendChild(row);
+    }
+  }
+
+  function openConflictContextMenu(event, target) {
+    closeAllPopovers();
+    const menu = $("conflict-context-menu");
+    if (!menu) return;
+    menu.innerHTML = "";
+
+    const addHeader = (text) => {
+      const h = document.createElement("div");
+      h.className = "context-menu-header";
+      h.textContent = text;
+      h.title = text;
+      menu.appendChild(h);
+    };
+    const addDivider = () => {
+      const d = document.createElement("div");
+      d.className = "menu-divider";
+      menu.appendChild(d);
+    };
+    const addItem = (label, onClick, danger = false) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "menu-item" + (danger ? " text-danger" : "");
+      btn.setAttribute("role", "menuitem");
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        closeContextMenu();
+        onClick();
+      });
+      menu.appendChild(btn);
+    };
+
+    if (target.kind === "resolved") {
+      const rec = target.record;
+      addHeader(`${rec.path}（${rec.strategy_label}）`);
+      addItem("撤销解决，恢复为冲突态重新选择", () => handleUndoResolved(rec.path));
+      if (state.resolvedConflicts.length > 1) {
+        addDivider();
+        addItem(`撤销全部 ${state.resolvedConflicts.length} 个已解决文件`, () => handleUndoAllResolved(), true);
+      }
+    } else {
+      const paths = target.paths || [];
+      const isBatch = paths.length > 1;
+      const primary = target.primary;
+      const pathSet = new Set(paths);
+      const targets = state.conflicts.filter((f) => pathSet.has(f.path));
+      const unityReady = isUnityReady();
+      const textTargets = targets.filter((f) => !isSpecialConflict(f));
+      const unityTargets = unityReady ? targets.filter((f) => f.is_unity_asset && !isSpecialConflict(f)) : [];
+      const hasDeleteMod = targets.some((f) => f.is_delete_mod);
+
+      addHeader(isBatch ? `对已勾选的 ${paths.length} 个文件执行：` : (primary ? primary.path : paths[0]));
+
+      if (isBatch) {
+        addItem(`全部保留本地版本 (Ours) (${paths.length})`, () => handleBatchSideStrategy("ours", paths));
+        addItem(`全部保留传入版本 (Theirs) (${paths.length})`, () => handleBatchSideStrategy("theirs", paths));
+        if (hasDeleteMod) {
+          addItem(`全部删除选中文件 (${paths.length})`, () => handleBatchSideStrategy("delete", paths), true);
+        }
+        if (textTargets.length > 0 || unityTargets.length > 0) {
+          addDivider();
+          if (unityTargets.length > 0) {
+            addItem(`Unity 智能合并选中资产 (${unityTargets.length})`, () => handleBatchUnityResolve(unityTargets.map((f) => f.path)));
+          }
+          if (textTargets.length > 0) {
+            addItem(`AI 批量生成合并方案 (${textTargets.length})`, () => handleBatchAIResolve(textTargets.map((f) => f.path)));
+          }
+        }
+      } else if (primary) {
+        addItem(`采用本地版本 (Ours)${primary.is_delete_mod && !primary.has_ours ? "（删除文件）" : ""}`, () => handleSideStrategy("ours", primary.path));
+        addItem(`采用传入版本 (Theirs)${primary.is_delete_mod && !primary.has_theirs ? "（删除文件）" : ""}`, () => handleSideStrategy("theirs", primary.path));
+        if (primary.is_delete_mod || primary.is_binary) {
+          addItem("删除此冲突文件", () => handleSideStrategy("delete", primary.path), true);
+        }
+        if (!isSpecialConflict(primary)) {
+          addDivider();
+          if (primary.is_unity_asset && unityReady) {
+            addItem("使用 UnityYAMLMerge 语义合并", () => {
+              state.activeConflictPath = primary.path;
+              handleUnityResolveOne(primary.path);
+            });
+          }
+          addItem("使用 AI 生成合并方案", () => {
+            state.activeConflictPath = primary.path;
+            renderConflictWorkspace();
+            handleResolveOne("", primary.path);
+          });
+          addItem("在右侧对比并手动编辑", () => {
+            state.activeConflictPath = primary.path;
+            renderConflictWorkspace();
+          });
+        }
+        addDivider();
+        addItem("恢复原始冲突内容", () => {
+          state.activeConflictPath = primary.path;
+          handleRestoreConflict(primary.path);
+        });
+      }
+    }
+
+    menu.classList.remove("hidden");
+    const rect = menu.getBoundingClientRect();
+    let x = event.clientX;
+    let y = event.clientY;
+    if (x + rect.width > window.innerWidth - 8) x = Math.max(8, window.innerWidth - rect.width - 8);
+    if (y + rect.height > window.innerHeight - 8) y = Math.max(8, window.innerHeight - rect.height - 8);
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
   }
 
   function getActiveConflictFile() {
@@ -1553,7 +1925,13 @@
       ? "二进制冲突"
       : (f.is_delete_mod ? `删除/修改 (${f.status_code})` : `${hunkCount} 处冲突 · ${f.eol === "\r\n" ? "CRLF" : "LF"}`);
 
-    const isSpecial = f.is_binary || (f.is_delete_mod && hunkCount === 0);
+    // 顶栏一级快捷「保留本地 / 保留传入」按钮文案适配 DU/UD
+    const barOursLabel = $("btn-bar-ours").querySelector(".btn-label");
+    if (barOursLabel) barOursLabel.textContent = (f.is_delete_mod && !f.has_ours) ? "保留本地(删)" : "保留本地";
+    const barTheirsLabel = $("btn-bar-theirs").querySelector(".btn-label");
+    if (barTheirsLabel) barTheirsLabel.textContent = (f.is_delete_mod && !f.has_theirs) ? "保留传入(删)" : "保留传入";
+
+    const isSpecial = isSpecialConflict(f);
     const useUnityPrimary = !isSpecial && f.is_unity_asset && isUnityReady();
     $("special-conflict-card").classList.toggle("hidden", !isSpecial);
     $("text-conflict-area").classList.toggle("hidden", isSpecial);
@@ -1580,6 +1958,8 @@
           ? "该 Unity 资产当前为二进制序列化格式，无法使用 UnityYAMLMerge 或文本合并，请选择保留本地或传入版本。"
           : "二进制文件无法进行文本合并，请选择保留本地或传入版本。")
         : "一侧修改了文件而另一侧删除了文件，请确认保留哪一侧或直接删除。";
+      $("btn-special-ours").textContent = (f.is_delete_mod && !f.has_ours) ? "保留本地 (删除文件)" : "保留本地 (Ours)";
+      $("btn-special-theirs").textContent = (f.is_delete_mod && !f.has_theirs) ? "保留传入 (删除文件)" : "保留传入 (Theirs)";
       return;
     }
 
@@ -1716,14 +2096,15 @@
       unityNote: draft.unityNote || "",
       semanticExplain: draft.semanticExplain || "",
       hasConflicts: false,
+      source: "ai",
     };
     return true;
   }
 
-  async function handleUnityResolveOne() {
-    const f = getActiveConflictFile();
+  async function handleUnityResolveOne(targetPath = "", triggerBtn = null) {
+    const f = targetPath ? state.conflicts.find((x) => x.path === targetPath) : getActiveConflictFile();
     if (!f) return;
-    const btn = $("btn-unity-resolve-one");
+    const btn = triggerBtn || $("btn-unity-resolve-one");
     setBusy(btn, true, "合并中...");
     try {
       const res = await api("/api/unity/resolve", {
@@ -1732,11 +2113,13 @@
       });
       if (res.auto_applied) {
         delete state.conflictDrafts[f.path];
-        toast(`UnityYAMLMerge 已干净合并并自动暂存：${f.path}`, "success", 4200);
+        state.selectedConflictPaths.delete(f.path);
+        toast(`UnityYAMLMerge 已合并并暂存：${f.path}（可在左侧撤销）`, "success", 4200);
         if (res.summary) applySummary(res.summary);
         await loadConflicts();
         return;
       }
+      state.activeConflictPath = f.path;
       state.conflictDrafts[f.path] = {
         content: res.resolved_content != null ? res.resolved_content : (f.raw_content || ""),
         explanation: "",
@@ -1746,6 +2129,7 @@
         stats: "UnityYAMLMerge · 需确认",
         diff: res.diff || [],
         hasConflicts: !!res.has_conflicts,
+        source: "unity",
       };
       renderConflictWorkspace();
       toast("UnityYAMLMerge 检测到同属性真冲突，可查看对象级说明后使用「AI 辅助」或选择 Ours / Theirs", "warn", 5200);
@@ -1767,6 +2151,7 @@
       for (const it of (res.items || [])) {
         if (it.auto_applied) {
           delete state.conflictDrafts[it.path];
+          state.selectedConflictPaths.delete(it.path);
         } else if (it.has_conflicts) {
           state.conflictDrafts[it.path] = {
             content: it.resolved_content || "",
@@ -1777,13 +2162,14 @@
             stats: "UnityYAMLMerge · 需确认",
             diff: it.diff || [],
             hasConflicts: true,
+            source: "unity",
           };
         }
       }
       if (res.summary) applySummary(res.summary);
       await loadConflicts();
       const parts = [];
-      if (res.applied_count > 0) parts.push(`已自动解决并暂存 ${res.applied_count} 个`);
+      if (res.applied_count > 0) parts.push(`已合并并暂存 ${res.applied_count} 个`);
       if (res.conflict_count > 0) parts.push(`${res.conflict_count} 个存在同属性真冲突待确认`);
       if (res.error_count > 0) parts.push(`${res.error_count} 个失败`);
       toast(`UnityYAMLMerge 完成：${parts.join("，") || "无待处理 Unity 资产"}`, res.conflict_count > 0 || res.error_count > 0 ? "warn" : "success", 5000);
@@ -1794,14 +2180,73 @@
     }
   }
 
-  async function handleResolveOne(feedback = "") {
-    const f = getActiveConflictFile();
+  async function handleBatchUnityResolve(paths) {
+    const pathSet = new Set(paths || Array.from(state.selectedConflictPaths));
+    const targets = state.conflicts.filter((f) => pathSet.has(f.path) && f.is_unity_asset && !isSpecialConflict(f));
+    if (!targets.length) {
+      toast("所选文件中没有可 Unity 智能合并的资产", "warn");
+      return;
+    }
+    const btn = $("btn-batch-unity");
+    setBusy(btn, true, `合并 0/${targets.length}`);
+    let applied = 0;
+    let conflicted = 0;
+    let failed = 0;
+    let lastSummary = null;
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        btn.textContent = `合并 ${i + 1}/${targets.length}`;
+        const f = targets[i];
+        try {
+          const res = await api("/api/unity/resolve", {
+            method: "POST",
+            body: { path: f.path, auto_apply: true },
+          });
+          if (res.summary) lastSummary = res.summary;
+          if (res.auto_applied) {
+            applied++;
+            delete state.conflictDrafts[f.path];
+            state.selectedConflictPaths.delete(f.path);
+          } else if (res.has_conflicts) {
+            conflicted++;
+            state.conflictDrafts[f.path] = {
+              content: res.resolved_content != null ? res.resolved_content : (f.raw_content || ""),
+              explanation: "",
+              unityNote: res.explanation || "存在无法自动合并的同属性语义冲突",
+              semanticExplain: res.semantic_explain || "",
+              warning: res.warning || "",
+              stats: "UnityYAMLMerge · 需确认",
+              diff: res.diff || [],
+              hasConflicts: true,
+              source: "unity",
+            };
+          }
+        } catch (err) {
+          failed++;
+          toast(`${f.path} 失败: ${err.message}`, "error");
+        }
+      }
+      if (lastSummary) applySummary(lastSummary);
+      await loadConflicts();
+      const parts = [];
+      if (applied > 0) parts.push(`已合并并暂存 ${applied} 个`);
+      if (conflicted > 0) parts.push(`${conflicted} 个存在真冲突待确认`);
+      if (failed > 0) parts.push(`${failed} 个失败`);
+      toast(`Unity 批量合并：${parts.join("，")}`, conflicted > 0 || failed > 0 ? "warn" : "success", 4800);
+    } finally {
+      setBusy(btn, false);
+    }
+  }
+
+  async function handleResolveOne(feedback = "", targetPath = "", triggerBtn = null) {
+    const f = targetPath ? state.conflicts.find((x) => x.path === targetPath) : getActiveConflictFile();
     if (!f) return;
-    const btn = feedback ? $("btn-conflict-rewrite") : $("btn-ai-resolve-one");
+    const btn = triggerBtn || (feedback ? $("btn-conflict-rewrite") : $("btn-ai-resolve-one"));
     setBusy(btn, true, feedback ? "合并中..." : "分析中...");
     try {
       await resolveConflictWithAI(f, feedback);
       if (feedback) $("conflict-feedback-input").value = "";
+      state.activeConflictPath = f.path;
       renderConflictWorkspace();
       toast(`已生成 ${f.path} 合并方案，核对后点击「应用」`, "success");
     } catch (err) {
@@ -1811,10 +2256,40 @@
     }
   }
 
-  async function handleResolveAll() {
-    const targets = state.conflicts.filter((f) => !f.is_binary && !(f.is_delete_mod && !(f.hunks || []).length));
+  async function handleBatchAIResolve(paths) {
+    const pathSet = new Set(paths || Array.from(state.selectedConflictPaths));
+    const targets = state.conflicts.filter((f) => pathSet.has(f.path) && !isSpecialConflict(f));
     if (!targets.length) {
-      toast("没有可自动处理的冲突文件", "warn");
+      toast("所选文件中没有支持 AI 合并的文本文件（二进制或删除冲突请直接选本地/传入）", "warn", 4200);
+      return;
+    }
+    const btn = $("btn-batch-ai");
+    setBusy(btn, true, `AI 0/${targets.length}`);
+    let ok = 0;
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        btn.textContent = `AI ${i + 1}/${targets.length}`;
+        try {
+          await resolveConflictWithAI(targets[i], "");
+          ok++;
+        } catch (err) {
+          toast(`${targets[i].path} 失败: ${err.message}`, "error");
+        }
+      }
+      if (targets.length > 0) {
+        state.activeConflictPath = targets[0].path;
+      }
+      renderConflictWorkspace();
+      toast(`已为 ${ok}/${targets.length} 个选中文件生成 AI 方案，请核对后点击「应用」`, ok === targets.length ? "success" : "warn", 4600);
+    } finally {
+      setBusy(btn, false);
+    }
+  }
+
+  async function handleResolveAll() {
+    const targets = state.conflicts.filter((f) => !isSpecialConflict(f));
+    if (!targets.length) {
+      toast("没有可智能合并的文本冲突文件", "warn");
       return;
     }
 
@@ -1841,6 +2316,7 @@
         for (const it of (ures.items || [])) {
           if (it.auto_applied) {
             delete state.conflictDrafts[it.path];
+            state.selectedConflictPaths.delete(it.path);
           } else if (it.has_conflicts) {
             state.conflictDrafts[it.path] = {
               content: it.resolved_content || "",
@@ -1851,6 +2327,7 @@
               stats: "UnityYAMLMerge · 需确认",
               diff: it.diff || [],
               hasConflicts: true,
+              source: "unity",
             };
           }
         }
@@ -1870,7 +2347,7 @@
       await loadConflicts();
       const summaryParts = [];
       if (unityTargets.length > 0) {
-        summaryParts.push(`Unity 智能合并自动应用 ${unityApplied}/${unityTargets.length}`);
+        summaryParts.push(`Unity 合并暂存 ${unityApplied}/${unityTargets.length}`);
         if (unityRemained > 0) summaryParts.push(`${unityRemained} 个 Unity 真冲突待确认`);
       }
       if (aiTargets.length > 0) {
@@ -1892,6 +2369,8 @@
       toast("代码中仍存在未清理的 Git 冲突标记，请先处理后再应用", "error", 5000);
       return;
     }
+    const draft = state.conflictDrafts[f.path];
+    const source = (draft && draft.source) ? draft.source : "manual";
     const btn = $("btn-apply-conflict");
     setBusy(btn, true, "应用中...");
     try {
@@ -1903,10 +2382,12 @@
           eol: f.eol || "\n",
           trailing_nl: f.trailing_nl !== false,
           stage: true,
+          source,
         },
       });
       delete state.conflictDrafts[f.path];
-      toast(`已应用并标记解决: ${f.path}`, "success");
+      state.selectedConflictPaths.delete(f.path);
+      toast(`已应用并标记解决: ${f.path}（可在左侧撤销）`, "success");
       applySummary(res.summary);
       await loadConflicts();
     } catch (err) {
@@ -1916,9 +2397,16 @@
     }
   }
 
-  async function handleSideStrategy(side) {
+  function sideActionLabel(side) {
+    if (side === "ours") return "保留本地 (Ours)";
+    if (side === "theirs") return "保留传入 (Theirs)";
+    if (side === "delete") return "删除文件";
+    return side;
+  }
+
+  async function handleSideStrategy(side, targetPath = "") {
     closeAllPopovers();
-    const f = getActiveConflictFile();
+    const f = targetPath ? state.conflicts.find((x) => x.path === targetPath) : getActiveConflictFile();
     if (!f) return;
     try {
       const res = await api("/api/conflicts/side", {
@@ -1926,17 +2414,53 @@
         body: { path: f.path, side },
       });
       delete state.conflictDrafts[f.path];
-      toast(`已应用策略 (${side}): ${f.path}`, "success");
+      state.selectedConflictPaths.delete(f.path);
+      toast(`已${sideActionLabel(side)}: ${f.path}（可在左侧撤销）`, "success");
       applySummary(res.summary);
       await loadConflicts();
     } catch (err) {
-      toast("应用策略失败: " + err.message, "error");
+      toast("应用策略失败: " + err.message, "error", 5000);
     }
   }
 
-  async function handleRestoreConflict() {
+  async function handleBatchSideStrategy(side, paths = null) {
     closeAllPopovers();
-    const f = getActiveConflictFile();
+    const list = paths && paths.length ? paths : Array.from(state.selectedConflictPaths);
+    if (!list.length) {
+      toast("请先勾选至少一个冲突文件", "warn");
+      return;
+    }
+    const btnMap = { ours: $("btn-batch-ours"), theirs: $("btn-batch-theirs"), delete: $("btn-batch-delete") };
+    const btn = btnMap[side];
+    setBusy(btn, true, "处理中...");
+    try {
+      const res = await api("/api/conflicts/batch-side", {
+        method: "POST",
+        body: { paths: list, side },
+      });
+      for (const r of (res.results || [])) {
+        if (r.ok) {
+          delete state.conflictDrafts[r.path];
+          state.selectedConflictPaths.delete(r.path);
+        }
+      }
+      if (res.summary) applySummary(res.summary);
+      await loadConflicts();
+      if (res.failed > 0) {
+        toast(`批量${sideActionLabel(side)}：成功 ${res.succeeded} 个，失败 ${res.failed} 个`, "warn", 4800);
+      } else {
+        toast(`已对 ${res.succeeded} 个文件执行「${sideActionLabel(side)}」（可随时撤销）`, "success", 4200);
+      }
+    } catch (err) {
+      toast("批量操作失败: " + err.message, "error", 5000);
+    } finally {
+      setBusy(btn, false);
+    }
+  }
+
+  async function handleRestoreConflict(targetPath = "") {
+    closeAllPopovers();
+    const f = targetPath ? state.conflicts.find((x) => x.path === targetPath) : getActiveConflictFile();
     if (!f) return;
     try {
       const res = await api("/api/conflicts/restore", {
@@ -1944,11 +2468,58 @@
         body: { path: f.path },
       });
       delete state.conflictDrafts[f.path];
-      $("conflict-resolved-editor").value = res.raw_content || "";
+      if ($("conflict-resolved-editor")) {
+        $("conflict-resolved-editor").value = res.raw_content || "";
+      }
       toast(`已恢复原始冲突: ${f.path}`, "info");
+      if (res.summary) applySummary(res.summary);
       await loadConflicts();
     } catch (err) {
       toast(err.message, "error");
+    }
+  }
+
+  async function handleUndoResolved(path, triggerBtn = null) {
+    closeAllPopovers();
+    if (!path) return;
+    if (triggerBtn) setBusy(triggerBtn, true, "撤销中...");
+    try {
+      const res = await api("/api/conflicts/restore", {
+        method: "POST",
+        body: { path },
+      });
+      delete state.conflictDrafts[path];
+      state.activeConflictPath = path;
+      toast(`已撤销解决，恢复为冲突态: ${path}`, "info");
+      if (res.summary) applySummary(res.summary);
+      await loadConflicts();
+    } catch (err) {
+      toast("撤销失败: " + err.message, "error", 5000);
+    } finally {
+      if (triggerBtn) setBusy(triggerBtn, false);
+    }
+  }
+
+  async function handleUndoAllResolved() {
+    closeAllPopovers();
+    if (!state.resolvedConflicts.length) return;
+    const btn = $("btn-undo-all-resolved");
+    setBusy(btn, true, "撤销中...");
+    try {
+      const res = await api("/api/conflicts/batch-restore", {
+        method: "POST",
+        body: { paths: [] },
+      });
+      for (const r of (res.results || [])) {
+        if (r.ok) delete state.conflictDrafts[r.path];
+      }
+      if (res.summary) applySummary(res.summary);
+      await loadConflicts();
+      toast(`已撤销 ${res.restored} 个文件并恢复为冲突态`, res.failed > 0 ? "warn" : "info", 4000);
+    } catch (err) {
+      toast("批量撤销失败: " + err.message, "error", 5000);
+    } finally {
+      setBusy(btn, false);
     }
   }
 
@@ -2119,12 +2690,17 @@
 
   // ---------------- 事件绑定 ----------------
   function bindEvents() {
-    // 全局点击外部关闭 Popover，Esc 关闭 Modal 或 Popover
+    // 全局点击外部关闭 Popover / 右键菜单，Esc 关闭 Modal 或 Popover
     document.addEventListener("click", (e) => {
+      if (!e.target.closest(".context-menu")) {
+        closeContextMenu();
+      }
       if (!e.target.closest(".popover-anchor")) {
         closeAllPopovers();
       }
     });
+    window.addEventListener("resize", closeContextMenu);
+    window.addEventListener("scroll", closeContextMenu, true);
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         if (!$("unity-modal-backdrop").classList.contains("hidden")) {
@@ -2157,7 +2733,7 @@
     $("btn-unity-oneclick-setup").addEventListener("click", handleUnityOneClickSetup);
     $("btn-unity-banner-setup").addEventListener("click", openUnityModal);
     $("btn-unity-resolve-all").addEventListener("click", handleUnityResolveAll);
-    $("btn-unity-resolve-one").addEventListener("click", handleUnityResolveOne);
+    $("btn-unity-resolve-one").addEventListener("click", () => handleUnityResolveOne());
     $("btn-settings-unity-open").addEventListener("click", openUnityModal);
     $("btn-settings-unity-refresh").addEventListener("click", async () => {
       await loadUnityStatus(true);
@@ -2349,6 +2925,26 @@
     });
 
     // 视图 3：冲突解决
+    $("conflict-select-all").addEventListener("change", (e) => {
+      const visible = getFilteredUnresolvedConflicts();
+      if (e.target.checked) {
+        for (const f of visible) state.selectedConflictPaths.add(f.path);
+      } else {
+        for (const f of visible) state.selectedConflictPaths.delete(f.path);
+      }
+      renderConflictSidebar();
+    });
+    $("conflict-filter-input").addEventListener("input", (e) => {
+      state.conflictFilter = e.target.value;
+      renderConflictSidebar();
+    });
+    $("btn-batch-ours").addEventListener("click", () => handleBatchSideStrategy("ours"));
+    $("btn-batch-theirs").addEventListener("click", () => handleBatchSideStrategy("theirs"));
+    $("btn-batch-ai").addEventListener("click", () => handleBatchAIResolve());
+    $("btn-batch-unity").addEventListener("click", () => handleBatchUnityResolve());
+    $("btn-batch-delete").addEventListener("click", () => handleBatchSideStrategy("delete"));
+    $("btn-undo-all-resolved").addEventListener("click", handleUndoAllResolved);
+
     $("btn-ai-resolve-all").addEventListener("click", handleResolveAll);
     $("btn-ai-resolve-one").addEventListener("click", () => handleResolveOne(""));
     $("btn-conflict-rewrite").addEventListener("click", () => {
@@ -2364,12 +2960,17 @@
       e.stopPropagation();
       togglePopover("btn-conflict-more", "conflict-more-menu");
     });
+    $("btn-bar-ours").addEventListener("click", () => handleSideStrategy("ours"));
+    $("btn-bar-theirs").addEventListener("click", () => handleSideStrategy("theirs"));
+    $("btn-threeway-ours").addEventListener("click", () => handleSideStrategy("ours"));
+    $("btn-threeway-theirs").addEventListener("click", () => handleSideStrategy("theirs"));
     $("btn-side-ours").addEventListener("click", () => handleSideStrategy("ours"));
     $("btn-side-theirs").addEventListener("click", () => handleSideStrategy("theirs"));
+    $("btn-side-delete").addEventListener("click", () => handleSideStrategy("delete"));
     $("btn-special-ours").addEventListener("click", () => handleSideStrategy("ours"));
     $("btn-special-theirs").addEventListener("click", () => handleSideStrategy("theirs"));
     $("btn-special-delete").addEventListener("click", () => handleSideStrategy("delete"));
-    $("btn-restore-conflict").addEventListener("click", handleRestoreConflict);
+    $("btn-restore-conflict").addEventListener("click", () => handleRestoreConflict());
     $("btn-finish-operation").addEventListener("click", handleFinishOperation);
     $("btn-conflict-continue").addEventListener("click", handleFinishOperation);
     $("btn-conflict-abort").addEventListener("click", handleAbortOperation);

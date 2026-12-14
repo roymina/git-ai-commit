@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -34,8 +35,34 @@ type Options struct {
 }
 
 type backupSnapshot struct {
-	RawBytes []byte
-	EOL      string
+	Path            string
+	StatusCode      string
+	IsBinary        bool
+	IsDeleteMod     bool
+	IsUnityAsset    bool
+	UnityAssetKind  string
+	UnityAssetLabel string
+	HasOurs         bool
+	HasTheirs       bool
+	Existed         bool
+	Perm            os.FileMode
+	RawBytes        []byte
+	EOL             string
+	StageEntries    []gitutil.IndexStageEntry
+}
+
+// ResolvedConflictRecord 记录当前冲突会话中单个已被用户解决的冲突文件，用于列表回显与一键撤销。
+type ResolvedConflictRecord struct {
+	Path            string `json:"path"`
+	StatusCode      string `json:"status_code"`
+	Strategy        string `json:"strategy"`       // ours / theirs / delete / ai / unity / manual
+	StrategyLabel   string `json:"strategy_label"` // 保留本地 / 保留传入 / 已删除 / AI 合并 / Unity 合并 / 手动应用
+	IsBinary        bool   `json:"is_binary"`
+	IsDeleteMod     bool   `json:"is_delete_mod"`
+	IsUnityAsset    bool   `json:"is_unity_asset,omitempty"`
+	UnityAssetLabel string `json:"unity_asset_label,omitempty"`
+	CanUndo         bool   `json:"can_undo"`
+	ResolvedAt      string `json:"resolved_at"`
 }
 
 // Server 提供本地回环 HTTP + SSE 服务，将前端桌面界面与核心 Git/AI 引擎桥接。
@@ -62,6 +89,7 @@ type Server struct {
 
 	backupMu sync.Mutex
 	backups  map[string]backupSnapshot
+	resolved map[string]ResolvedConflictRecord
 
 	unityMu     sync.Mutex
 	unityStatus unity.Status
@@ -102,6 +130,7 @@ func NewServer(opts Options) (*Server, error) {
 		lastPing:   time.Now(),
 		shutdownCh: make(chan struct{}),
 		backups:    make(map[string]backupSnapshot),
+		resolved:   make(map[string]ResolvedConflictRecord),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -239,7 +268,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/conflicts/diff", s.withAuth(s.handleConflictDiff))
 	s.mux.HandleFunc("/api/conflicts/apply", s.withAuth(s.handleConflictApply))
 	s.mux.HandleFunc("/api/conflicts/side", s.withAuth(s.handleConflictSide))
+	s.mux.HandleFunc("/api/conflicts/batch-side", s.withAuth(s.handleConflictBatchSide))
 	s.mux.HandleFunc("/api/conflicts/restore", s.withAuth(s.handleConflictRestore))
+	s.mux.HandleFunc("/api/conflicts/batch-restore", s.withAuth(s.handleConflictBatchRestore))
 	s.mux.HandleFunc("/api/conflicts/continue", s.withAuth(s.handleConflictContinue))
 	s.mux.HandleFunc("/api/conflicts/abort", s.withAuth(s.handleConflictAbort))
 
@@ -795,14 +826,30 @@ func (s *Server) handleConflictsList(w http.ResponseWriter, r *http.Request) {
 	}
 	unitySt := s.getUnityStatus(r.Context(), false)
 	conflict.AnnotateUnityAssets(files, unitySt)
-	// 首次加载时记录原始冲突备份，便于用户随时恢复
-	for _, f := range files {
-		s.ensureBackup(f.Path, f.EOL)
+
+	if meta.Operation == gitutil.ConflictOpNone && len(files) == 0 {
+		s.clearConflictSession()
+	} else {
+		stageMap := s.groupUnmergedStages()
+		activeSet := make(map[string]bool, len(files))
+		for _, f := range files {
+			norm := normRelPath(f.Path)
+			activeSet[norm] = true
+			s.captureConflictSnapshot(f, stageMap[norm])
+		}
+		// 若文件已重新回到未解决状态，移除已解决记录
+		s.backupMu.Lock()
+		for p := range activeSet {
+			delete(s.resolved, p)
+		}
+		s.backupMu.Unlock()
 	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"meta":  meta,
-		"files": files,
-		"unity": unitySt,
+		"meta":     meta,
+		"files":    files,
+		"resolved": s.listResolvedRecords(),
+		"unity":    unitySt,
 	})
 }
 
@@ -834,7 +881,7 @@ func (s *Server) handleConflictResolve(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.ensureBackup(cf.Path, cf.EOL)
+	s.captureConflictSnapshot(cf, nil)
 
 	extraPrompt := cfg.ExtraPrompt
 	unitySt := s.getUnityStatus(r.Context(), false)
@@ -893,6 +940,7 @@ func (s *Server) handleConflictApply(w http.ResponseWriter, r *http.Request) {
 		EOL        string `json:"eol"`
 		TrailingNL bool   `json:"trailing_nl"`
 		Stage      bool   `json:"stage"`
+		Source     string `json:"source"` // "ai" / "unity" / "manual"
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -901,11 +949,18 @@ func (s *Server) handleConflictApply(w http.ResponseWriter, r *http.Request) {
 	if req.EOL == "" {
 		req.EOL = "\n"
 	}
-	s.ensureBackup(req.Path, req.EOL)
+	s.ensureBackupByPath(req.Path, req.EOL)
 
 	if err := conflict.WriteAndStageResolved(s.repo, req.Path, req.Content, req.EOL, req.TrailingNL, req.Stage); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if req.Stage {
+		strategy := strings.ToLower(strings.TrimSpace(req.Source))
+		if strategy == "" {
+			strategy = "manual"
+		}
+		s.recordResolved(req.Path, strategy)
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":      true,
@@ -922,14 +977,93 @@ func (s *Server) handleConflictSide(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.ensureBackup(req.Path, "\n")
+	s.ensureBackupByPath(req.Path, "\n")
 	if err := s.repo.CheckoutConflictSide(req.Path, req.Side); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.recordResolved(req.Path, strings.ToLower(strings.TrimSpace(req.Side)))
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":      true,
 		"summary": s.repo.Summary(),
+	})
+}
+
+func (s *Server) handleConflictBatchSide(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
+		return
+	}
+	type batchSideItem struct {
+		Path string `json:"path"`
+		Side string `json:"side"`
+	}
+	var req struct {
+		Paths []string        `json:"paths"`
+		Side  string          `json:"side"`
+		Items []batchSideItem `json:"items"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	items := req.Items
+	if len(items) == 0 && len(req.Paths) > 0 {
+		for _, p := range req.Paths {
+			items = append(items, batchSideItem{Path: p, Side: req.Side})
+		}
+	}
+	if len(items) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "请选择至少一个冲突文件")
+		return
+	}
+
+	// 预先捕获当前冲突文件的完整快照与 stage 信息，支持后续逐个撤销
+	if curFiles, _, err := conflict.LoadAllConflicts(s.repo); err == nil {
+		unitySt := s.getUnityStatus(r.Context(), false)
+		conflict.AnnotateUnityAssets(curFiles, unitySt)
+		stageMap := s.groupUnmergedStages()
+		for _, f := range curFiles {
+			s.captureConflictSnapshot(f, stageMap[normRelPath(f.Path)])
+		}
+	}
+
+	type batchResult struct {
+		Path  string `json:"path"`
+		Side  string `json:"side"`
+		OK    bool   `json:"ok"`
+		Error string `json:"error,omitempty"`
+	}
+	results := make([]batchResult, 0, len(items))
+	succeeded := 0
+	failed := 0
+
+	for _, it := range items {
+		p := normRelPath(it.Path)
+		side := strings.ToLower(strings.TrimSpace(it.Side))
+		if p == "" {
+			failed++
+			results = append(results, batchResult{Path: it.Path, Side: side, OK: false, Error: "文件路径不能为空"})
+			continue
+		}
+		s.ensureBackupByPath(p, "\n")
+		if err := s.repo.CheckoutConflictSide(p, side); err != nil {
+			failed++
+			results = append(results, batchResult{Path: p, Side: side, OK: false, Error: err.Error()})
+			continue
+		}
+		s.recordResolved(p, side)
+		succeeded++
+		results = append(results, batchResult{Path: p, Side: side, OK: true})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":        failed == 0,
+		"succeeded": succeeded,
+		"failed":    failed,
+		"results":   results,
+		"summary":   s.repo.Summary(),
 	})
 }
 
@@ -941,21 +1075,65 @@ func (s *Server) handleConflictRestore(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.backupMu.Lock()
-	snap, ok := s.backups[req.Path]
-	s.backupMu.Unlock()
-	if !ok {
-		writeJSONError(w, http.StatusNotFound, "没有找到该文件的原始冲突备份")
-		return
-	}
-	absPath := filepath.Join(s.repo.Dir, filepath.FromSlash(req.Path))
-	if err := os.WriteFile(absPath, snap.RawBytes, 0o644); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("恢复原始文件失败: %v", err))
+	rawContent, err := s.restoreConflictPath(req.Path)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":          true,
-		"raw_content": strings.ReplaceAll(string(snap.RawBytes), "\r\n", "\n"),
+		"raw_content": rawContent,
+		"summary":     s.repo.Summary(),
+	})
+}
+
+func (s *Server) handleConflictBatchRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
+		return
+	}
+	var req struct {
+		Paths []string `json:"paths"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	paths := req.Paths
+	if len(paths) == 0 {
+		for _, rec := range s.listResolvedRecords() {
+			paths = append(paths, rec.Path)
+		}
+	}
+	if len(paths) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "没有可撤销的已解决文件")
+		return
+	}
+
+	type restoreResult struct {
+		Path  string `json:"path"`
+		OK    bool   `json:"ok"`
+		Error string `json:"error,omitempty"`
+	}
+	results := make([]restoreResult, 0, len(paths))
+	restored := 0
+	failed := 0
+	for _, p := range paths {
+		norm := normRelPath(p)
+		if _, err := s.restoreConflictPath(norm); err != nil {
+			failed++
+			results = append(results, restoreResult{Path: norm, OK: false, Error: err.Error()})
+			continue
+		}
+		restored++
+		results = append(results, restoreResult{Path: norm, OK: true})
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":       failed == 0,
+		"restored": restored,
+		"failed":   failed,
+		"results":  results,
+		"summary":  s.repo.Summary(),
 	})
 }
 
@@ -971,6 +1149,8 @@ func (s *Server) handleConflictContinue(w http.ResponseWriter, r *http.Request) 
 	errText := ""
 	if err != nil {
 		errText = err.Error()
+	} else if !hasMore {
+		s.clearConflictSession()
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":                 err == nil,
@@ -987,6 +1167,7 @@ func (s *Server) handleConflictAbort(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.clearConflictSession()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":      true,
 		"output":  out,
@@ -1268,7 +1449,7 @@ func (s *Server) handleUnityResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.ensureBackup(cf.Path, cf.EOL)
+	s.captureConflictSnapshot(cf, nil)
 	mres, err := unity.ResolveAsset(r.Context(), s.repo, st, cf.Path)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -1296,6 +1477,7 @@ func (s *Server) handleUnityResolve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		item.AutoApplied = true
+		s.recordResolved(cf.Path, "unity")
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -1347,13 +1529,14 @@ func (s *Server) handleUnityResolveAll(w http.ResponseWriter, r *http.Request) {
 	}
 	conflict.AnnotateUnityAssets(files, st)
 
+	stageMap := s.groupUnmergedStages()
 	var items []unityResolveAPIItem
 	var cleanCount, appliedCount, conflictCount, errorCount int
 	for _, cf := range files {
 		if !cf.IsUnityAsset || cf.IsBinary || (cf.IsDeleteMod && len(cf.Hunks) == 0) {
 			continue
 		}
-		s.ensureBackup(cf.Path, cf.EOL)
+		s.captureConflictSnapshot(cf, stageMap[normRelPath(cf.Path)])
 		mres, rerr := unity.ResolveAsset(r.Context(), s.repo, st, cf.Path)
 		if rerr != nil {
 			errorCount++
@@ -1390,6 +1573,7 @@ func (s *Server) handleUnityResolveAll(w http.ResponseWriter, r *http.Request) {
 				} else {
 					item.AutoApplied = true
 					appliedCount++
+					s.recordResolved(cf.Path, "unity")
 				}
 			}
 		} else if mres.HasConflicts {
@@ -1438,16 +1622,244 @@ func (s *Server) findConflictFile(path string) (conflict.ConflictFile, gitutil.C
 	return conflict.ConflictFile{}, meta, fmt.Errorf("未找到处于冲突状态的文件: %s", path)
 }
 
-func (s *Server) ensureBackup(relPath, eol string) {
-	s.backupMu.Lock()
-	defer s.backupMu.Unlock()
-	if _, exists := s.backups[relPath]; exists {
+func normRelPath(p string) string {
+	return filepath.ToSlash(strings.TrimSpace(p))
+}
+
+func (s *Server) groupUnmergedStages() map[string][]gitutil.IndexStageEntry {
+	entries, err := s.repo.UnmergedStageEntries("")
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	res := make(map[string][]gitutil.IndexStageEntry)
+	for _, e := range entries {
+		k := normRelPath(e.Path)
+		res[k] = append(res[k], e)
+	}
+	return res
+}
+
+func (s *Server) captureConflictSnapshot(cf conflict.ConflictFile, preloadedStages []gitutil.IndexStageEntry) {
+	norm := normRelPath(cf.Path)
+	if norm == "" {
 		return
 	}
-	absPath := filepath.Join(s.repo.Dir, filepath.FromSlash(relPath))
-	if data, err := os.ReadFile(absPath); err == nil {
-		s.backups[relPath] = backupSnapshot{RawBytes: data, EOL: eol}
+	s.backupMu.Lock()
+	existing, exists := s.backups[norm]
+	s.backupMu.Unlock()
+	if exists && len(existing.StageEntries) > 0 {
+		return
 	}
+
+	stages := preloadedStages
+	if len(stages) == 0 {
+		stages, _ = s.repo.UnmergedStageEntries(norm)
+	}
+
+	absPath := filepath.Join(s.repo.Dir, filepath.FromSlash(norm))
+	var rawBytes []byte
+	existed := false
+	perm := os.FileMode(0o644)
+	if info, serr := os.Stat(absPath); serr == nil && !info.IsDir() {
+		perm = info.Mode().Perm()
+		if data, rerr := os.ReadFile(absPath); rerr == nil {
+			rawBytes = data
+			existed = true
+		}
+	}
+
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
+	if prev, ok := s.backups[norm]; ok && len(prev.StageEntries) > 0 {
+		return
+	}
+	s.backups[norm] = backupSnapshot{
+		Path:            norm,
+		StatusCode:      cf.StatusCode,
+		IsBinary:        cf.IsBinary,
+		IsDeleteMod:     cf.IsDeleteMod,
+		IsUnityAsset:    cf.IsUnityAsset,
+		UnityAssetKind:  cf.UnityAssetKind,
+		UnityAssetLabel: cf.UnityAssetLabel,
+		HasOurs:         cf.HasOurs,
+		HasTheirs:       cf.HasTheirs,
+		Existed:         existed,
+		Perm:            perm,
+		RawBytes:        rawBytes,
+		EOL:             cf.EOL,
+		StageEntries:    stages,
+	}
+}
+
+func (s *Server) ensureBackupByPath(relPath, eol string) {
+	norm := normRelPath(relPath)
+	if norm == "" {
+		return
+	}
+	s.backupMu.Lock()
+	existing, exists := s.backups[norm]
+	s.backupMu.Unlock()
+	if exists && len(existing.StageEntries) > 0 {
+		return
+	}
+
+	if cf, _, err := s.findConflictFile(norm); err == nil {
+		unitySt := s.getUnityStatus(context.Background(), false)
+		files := []conflict.ConflictFile{cf}
+		conflict.AnnotateUnityAssets(files, unitySt)
+		s.captureConflictSnapshot(files[0], nil)
+		return
+	}
+
+	// 兜底：若文件已不在冲突列表中但需要保存工作区备份
+	stages, _ := s.repo.UnmergedStageEntries(norm)
+	absPath := filepath.Join(s.repo.Dir, filepath.FromSlash(norm))
+	var rawBytes []byte
+	existed := false
+	perm := os.FileMode(0o644)
+	if info, serr := os.Stat(absPath); serr == nil && !info.IsDir() {
+		perm = info.Mode().Perm()
+		if data, rerr := os.ReadFile(absPath); rerr == nil {
+			rawBytes = data
+			existed = true
+		}
+	}
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
+	if prev, ok := s.backups[norm]; ok && len(prev.StageEntries) > 0 {
+		return
+	}
+	s.backups[norm] = backupSnapshot{
+		Path:         norm,
+		Existed:      existed,
+		Perm:         perm,
+		RawBytes:     rawBytes,
+		EOL:          eol,
+		StageEntries: stages,
+	}
+}
+
+func strategyDisplayLabel(strategy string) string {
+	switch strings.ToLower(strings.TrimSpace(strategy)) {
+	case "ours":
+		return "保留本地"
+	case "theirs":
+		return "保留传入"
+	case "delete":
+		return "已删除"
+	case "ai":
+		return "AI 合并"
+	case "unity":
+		return "Unity 合并"
+	default:
+		return "手动应用"
+	}
+}
+
+func (s *Server) recordResolved(relPath, strategy string) {
+	norm := normRelPath(relPath)
+	if norm == "" {
+		return
+	}
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
+	snap := s.backups[norm]
+	s.resolved[norm] = ResolvedConflictRecord{
+		Path:            norm,
+		StatusCode:      defaultStr(snap.StatusCode, "UU"),
+		Strategy:        strings.ToLower(strings.TrimSpace(strategy)),
+		StrategyLabel:   strategyDisplayLabel(strategy),
+		IsBinary:        snap.IsBinary,
+		IsDeleteMod:     snap.IsDeleteMod,
+		IsUnityAsset:    snap.IsUnityAsset,
+		UnityAssetLabel: snap.UnityAssetLabel,
+		CanUndo:         len(snap.StageEntries) > 0 || snap.Existed,
+		ResolvedAt:      time.Now().Format("15:04:05"),
+	}
+}
+
+func (s *Server) listResolvedRecords() []ResolvedConflictRecord {
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
+	if len(s.resolved) == 0 {
+		return []ResolvedConflictRecord{}
+	}
+	out := make([]ResolvedConflictRecord, 0, len(s.resolved))
+	for _, rec := range s.resolved {
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Path < out[j].Path
+	})
+	return out
+}
+
+func (s *Server) clearConflictSession() {
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
+	s.backups = make(map[string]backupSnapshot)
+	s.resolved = make(map[string]ResolvedConflictRecord)
+}
+
+func (s *Server) restoreConflictPath(relPath string) (string, error) {
+	norm := normRelPath(relPath)
+	if norm == "" {
+		return "", errors.New("文件路径不能为空")
+	}
+	absPath := filepath.Join(s.repo.Dir, filepath.FromSlash(norm))
+	cleanRepo := filepath.Clean(s.repo.Dir)
+	cleanAbs := filepath.Clean(absPath)
+	relCheck, err := filepath.Rel(cleanRepo, cleanAbs)
+	if err != nil || strings.HasPrefix(relCheck, "..") {
+		return "", fmt.Errorf("非法文件路径: %s", relPath)
+	}
+
+	s.backupMu.Lock()
+	snap, hasSnap := s.backups[norm]
+	s.backupMu.Unlock()
+
+	if hasSnap {
+		if len(snap.StageEntries) > 0 {
+			if err := s.repo.RestoreConflictIndex(norm, snap.StageEntries); err != nil {
+				return "", err
+			}
+		}
+		if snap.Existed {
+			if err := os.MkdirAll(filepath.Dir(cleanAbs), 0o755); err != nil {
+				return "", fmt.Errorf("创建父目录失败: %w", err)
+			}
+			perm := snap.Perm
+			if perm == 0 {
+				perm = 0o644
+			}
+			if err := os.WriteFile(cleanAbs, snap.RawBytes, perm); err != nil {
+				return "", fmt.Errorf("恢复原始文件失败: %w", err)
+			}
+		} else {
+			if err := os.Remove(cleanAbs); err != nil && !os.IsNotExist(err) {
+				return "", fmt.Errorf("清理工作区文件失败: %w", err)
+			}
+		}
+		s.backupMu.Lock()
+		delete(s.resolved, norm)
+		s.backupMu.Unlock()
+		if conflict.IsBinary(snap.RawBytes) {
+			return "", nil
+		}
+		return strings.ReplaceAll(string(snap.RawBytes), "\r\n", "\n"), nil
+	}
+
+	// 无内存快照时的兜底恢复（例如重启后）
+	if err := s.repo.RestoreConflictFallback(norm); err != nil {
+		return "", err
+	}
+	s.backupMu.Lock()
+	delete(s.resolved, norm)
+	s.backupMu.Unlock()
+	if data, rerr := os.ReadFile(cleanAbs); rerr == nil && !conflict.IsBinary(data) {
+		return strings.ReplaceAll(string(data), "\r\n", "\n"), nil
+	}
+	return "", nil
 }
 
 func (s *Server) repoRootOrEmpty() string {

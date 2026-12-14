@@ -1555,7 +1555,7 @@ input::placeholder, textarea::placeholder {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 240px 1fr;
+  grid-template-columns: 368px 1fr;
 }
 
 .conflict-sidebar {
@@ -1564,11 +1564,210 @@ input::placeholder, textarea::placeholder {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
 }
-.conflict-list {
+
+.conflict-sidebar-head {
+  padding: 0 12px;
+}
+.conflict-select-all-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.conflict-filter-box {
+  padding: 8px 10px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.conflict-batch-bar {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.conflict-batch-bar.has-selection {
+  background: var(--accent-soft-bg);
+  border-bottom-color: var(--accent-soft-border);
+}
+.conflict-batch-info {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.conflict-batch-bar.has-selection .conflict-batch-info .meta-text {
+  color: var(--accent-soft-fg);
+  font-weight: 600;
+}
+.conflict-batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.conflict-list-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 8px;
+}
+.conflict-list {
+  padding: 0;
+  gap: 4px;
+}
+.conflict-group-tip {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+.conflict-resolved-head {
+  justify-content: space-between;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 6px;
+}
+
+/* 逐文件冲突卡片（未解决） */
+.conflict-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+.conflict-card:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-default);
+}
+.conflict-card.selected {
+  background: var(--bg-active);
+  border-color: var(--accent-soft-border);
+}
+.conflict-card.checked {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.conflict-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.conflict-card-top input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.conflict-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding-left: 20px;
+}
+
+/* 紧凑行内版本选择按钮 */
+.mini-act-btn {
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 4px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+.mini-act-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.mini-act-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.mini-act-accent {
+  background: var(--accent-soft-bg);
+  border-color: var(--accent-soft-border);
+  color: var(--accent-soft-fg);
+}
+.mini-act-accent:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.mini-act-unity {
+  background: var(--accent-soft-bg);
+  border-color: var(--accent-soft-border);
+  color: var(--accent-soft-fg);
+}
+.mini-act-danger {
+  color: var(--danger-fg);
+  border-color: var(--danger-soft-border);
+  background: var(--danger-soft-bg);
+}
+.mini-act-danger:hover:not(:disabled) {
+  background: var(--danger-fg);
+  border-color: var(--danger-fg);
+  color: #fff;
+}
+
+/* 已解决冲突文件条目（可撤销） */
+.conflict-resolved-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  min-height: 34px;
+}
+.conflict-resolved-item:hover {
+  background: var(--bg-subtle);
+}
+.conflict-resolved-icon {
+  color: var(--success-fg);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.conflict-resolved-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.conflict-resolved-path {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+.conflict-resolved-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .conflict-workbench {
@@ -1578,9 +1777,23 @@ input::placeholder, textarea::placeholder {
   min-height: 0;
   background: var(--bg-surface);
 }
+.conflict-workbench-active {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.resolved-all-placeholder {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 24px;
+}
 
 .conflict-head {
-  gap: 12px;
+  gap: 10px;
 }
 .conflict-head-left {
   flex: 1;
@@ -1594,6 +1807,45 @@ input::placeholder, textarea::placeholder {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+.toolbar-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border-subtle);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.subpane-label-between {
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* 右键上下文菜单（TortoiseGit 风格） */
+.context-menu {
+  position: fixed;
+  z-index: 1200;
+  min-width: 210px;
+  max-width: 280px;
+  padding: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.context-menu-header {
+  padding: 5px 10px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .text-conflict-area {
@@ -2341,7 +2593,7 @@ input::placeholder, textarea::placeholder {
     grid-template-columns: 290px 1fr;
   }
   .resolve-split {
-    grid-template-columns: 200px 1fr;
+    grid-template-columns: 300px 1fr;
   }
   .model-chip {
     display: none;

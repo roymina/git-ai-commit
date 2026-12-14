@@ -117,6 +117,14 @@ type ConflictContextMeta struct {
 	TheirsLabel string     `json:"theirs_label,omitempty"`
 }
 
+// IndexStageEntry 记录 Git 索引中处于未合并状态的单个 stage 条目（1=Base, 2=Ours, 3=Theirs）。
+type IndexStageEntry struct {
+	Mode  string `json:"mode"`  // 如 "100644", "100755", "120000"
+	OID   string `json:"oid"`   // Git 对象哈希（SHA-1 40位或 SHA-256 64位）
+	Stage int    `json:"stage"` // 1, 2, 3
+	Path  string `json:"path"`  // slash 风格相对路径
+}
+
 // Repo 封装针对特定目录的 Git 操作，支持 CLI 与 GUI 并发安全使用。
 type Repo struct {
 	Dir string
@@ -716,6 +724,139 @@ func (r *Repo) CheckoutConflictSide(relPath, side string) error {
 	default:
 		return fmt.Errorf("不支持的冲突解决策略: %q（支持 ours / theirs / delete）", side)
 	}
+}
+
+// UnmergedStageEntries 读取指定路径（为空时读取全部）在 Git 索引中的 unmerged stage 1/2/3 条目。
+func (r *Repo) UnmergedStageEntries(relPath string) ([]IndexStageEntry, error) {
+	args := []string{"ls-files", "-u", "-z"}
+	if p := filepath.ToSlash(strings.TrimSpace(relPath)); p != "" {
+		args = append(args, "--", p)
+	}
+	out, err := r.runGit(args...)
+	if err != nil {
+		return nil, fmt.Errorf("读取冲突索引条目失败: %w", err)
+	}
+	if out == "" {
+		return nil, nil
+	}
+	parts := strings.Split(out, "\x00")
+	entries := make([]IndexStageEntry, 0, len(parts))
+	for _, rec := range parts {
+		if rec == "" {
+			continue
+		}
+		tabIdx := strings.IndexByte(rec, '\t')
+		if tabIdx <= 0 || tabIdx+1 >= len(rec) {
+			continue
+		}
+		metaFields := strings.Fields(rec[:tabIdx])
+		if len(metaFields) != 3 {
+			continue
+		}
+		stage, serr := strconv.Atoi(metaFields[2])
+		if serr != nil || stage < 1 || stage > 3 {
+			continue
+		}
+		entries = append(entries, IndexStageEntry{
+			Mode:  metaFields[0],
+			OID:   metaFields[1],
+			Stage: stage,
+			Path:  filepath.ToSlash(rec[tabIdx+1:]),
+		})
+	}
+	return entries, nil
+}
+
+// RestoreConflictIndex 通过 `git update-index --index-info` 将已暂存或已删除的路径精准恢复为原始 stage 1/2/3 冲突态。
+func (r *Repo) RestoreConflictIndex(relPath string, entries []IndexStageEntry) error {
+	relPath = filepath.ToSlash(strings.TrimSpace(relPath))
+	if relPath == "" {
+		return errors.New("文件路径不能为空")
+	}
+	if len(entries) == 0 {
+		return errors.New("缺少原始冲突索引快照，无法恢复未合并状态")
+	}
+
+	oidLen := len(entries[0].OID)
+	if oidLen < 40 {
+		oidLen = 40
+	}
+	zeroOID := strings.Repeat("0", oidLen)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "0 %s\t%s\n", zeroOID, quoteIndexInfoPath(relPath))
+	validCount := 0
+	for _, e := range entries {
+		if e.Stage < 1 || e.Stage > 3 || strings.TrimSpace(e.Mode) == "" || strings.TrimSpace(e.OID) == "" {
+			continue
+		}
+		p := filepath.ToSlash(strings.TrimSpace(e.Path))
+		if p == "" {
+			p = relPath
+		}
+		fmt.Fprintf(&sb, "%s %s %d\t%s\n", e.Mode, e.OID, e.Stage, quoteIndexInfoPath(p))
+		validCount++
+	}
+	if validCount == 0 {
+		return errors.New("原始冲突索引快照无效")
+	}
+
+	cmd := exec.Command("git", "-c", "core.quotepath=false", "update-index", "--index-info")
+	if r.Dir != "" {
+		cmd.Dir = r.Dir
+	}
+	configureHiddenCmd(cmd)
+	cmd.Stdin = strings.NewReader(sb.String())
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		msg := combineOutErr(outBuf.String(), errBuf.String())
+		if msg != "" {
+			return fmt.Errorf("恢复冲突索引失败: %s", msg)
+		}
+		return fmt.Errorf("恢复冲突索引失败: %w", err)
+	}
+	return nil
+}
+
+// RestoreConflictFallback 在缺少内存索引快照时，尝试通过 `git checkout -m` 还原单个文件的冲突状态。
+func (r *Repo) RestoreConflictFallback(relPath string) error {
+	relPath = filepath.ToSlash(strings.TrimSpace(relPath))
+	if relPath == "" {
+		return errors.New("文件路径不能为空")
+	}
+	if _, err := r.runGit("checkout", "-m", "--", relPath); err != nil {
+		return fmt.Errorf("恢复原始冲突失败: %w", err)
+	}
+	return nil
+}
+
+func quoteIndexInfoPath(p string) string {
+	needsQuote := strings.HasPrefix(p, `"`) || strings.ContainsAny(p, "\\\"\t\n\r")
+	if !needsQuote {
+		return p
+	}
+	var sb strings.Builder
+	sb.WriteByte('"')
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '\\':
+			sb.WriteString(`\\`)
+		case '"':
+			sb.WriteString(`\"`)
+		case '\t':
+			sb.WriteString(`\t`)
+		case '\n':
+			sb.WriteString(`\n`)
+		case '\r':
+			sb.WriteString(`\r`)
+		default:
+			sb.WriteByte(p[i])
+		}
+	}
+	sb.WriteByte('"')
+	return sb.String()
 }
 
 // ContinueOperation 在冲突全部解决并暂存后，完成 merge 提交或继续 rebase / cherry-pick。

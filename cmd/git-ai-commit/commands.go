@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"git-ai-commit/internal/config"
@@ -124,7 +125,7 @@ func runPullCommand(args []string) error {
 			return errors.New("git pull 产生合并冲突，请运行 `gix resolve` 或 `gix ui` 使用大模型解决")
 		}
 		reader := bufio.NewReader(os.Stdin)
-		ans, rerr := promptLine(reader, os.Stderr, "是否立即调用大模型解决冲突？[Y] 终端解决 / [g] 打开图形界面 / [n] 退出: ")
+		ans, rerr := promptLine(reader, os.Stderr, "是否立即进入冲突解决？[Y] 终端逐文件选择 / [g] 打开图形界面 / [n] 退出: ")
 		if rerr != nil {
 			return nil
 		}
@@ -307,8 +308,802 @@ func runResolveWorkflow(repo *gitutil.Repo, opts resolveCLIOptions) error {
 		return client, nil
 	}
 
-	reader := bufio.NewReader(os.Stdin)
+	if opts.autoYes || !ui.IsTerminal(os.Stdin) {
+		return runResolveWorkflowAuto(ctx, repo, cfg, unitySt, meta, targets, ensureLLMClient, opts.autoYes)
+	}
+	return runResolveWorkflowInteractive(ctx, repo, cfg, unitySt, meta, targets, ensureLLMClient)
+}
 
+type cliConflictAction struct {
+	Kind    string // "next", "select", "ours", "theirs", "delete", "ai", "unity", "undo", "finish", "quit"
+	All     bool
+	Indices []int // 0-based
+}
+
+func parseCLIConflictAction(input string, total int) (cliConflictAction, error) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return cliConflictAction{Kind: "next"}, nil
+	}
+	fields := strings.Fields(trimmed)
+	cmd := strings.ToLower(fields[0])
+	switch cmd {
+	case "q", "quit", "exit":
+		return cliConflictAction{Kind: "quit"}, nil
+	case "f", "finish", "c", "continue":
+		return cliConflictAction{Kind: "finish"}, nil
+	}
+
+	// 纯数字：进入单文件选择
+	if len(fields) == 1 {
+		if n, err := strconv.Atoi(cmd); err == nil {
+			if n < 1 || n > total {
+				return cliConflictAction{}, fmt.Errorf("编号 %d 超出范围（有效范围: 1-%d）", n, total)
+			}
+			return cliConflictAction{Kind: "select", Indices: []int{n - 1}}, nil
+		}
+	}
+
+	var kind string
+	switch cmd {
+	case "o", "ours":
+		kind = "ours"
+	case "t", "theirs":
+		kind = "theirs"
+	case "d", "del", "delete":
+		kind = "delete"
+	case "a", "ai":
+		kind = "ai"
+	case "u", "unity":
+		kind = "unity"
+	case "r", "undo", "restore":
+		kind = "undo"
+	default:
+		return cliConflictAction{}, fmt.Errorf("未识别的指令 %q，请输入文件编号，或使用 o / t / d / a / u / r / f / q", fields[0])
+	}
+
+	if len(fields) < 2 {
+		return cliConflictAction{}, fmt.Errorf("指令 %q 缺少文件编号，例如：%s 1 或 %s all", cmd, cmd, cmd)
+	}
+
+	var indices []int
+	seen := make(map[int]bool)
+	for _, rawTok := range fields[1:] {
+		for _, tok := range strings.Split(rawTok, ",") {
+			tok = strings.TrimSpace(strings.ToLower(tok))
+			if tok == "" {
+				continue
+			}
+			if tok == "all" || tok == "*" {
+				return cliConflictAction{Kind: kind, All: true}, nil
+			}
+			if strings.Contains(tok, "-") {
+				parts := strings.SplitN(tok, "-", 2)
+				start, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+				end, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+				if err1 != nil || err2 != nil || start < 1 || end > total || start > end {
+					return cliConflictAction{}, fmt.Errorf("无效的编号范围 %q（有效范围: 1-%d）", tok, total)
+				}
+				for i := start; i <= end; i++ {
+					if !seen[i-1] {
+						seen[i-1] = true
+						indices = append(indices, i-1)
+					}
+				}
+				continue
+			}
+			n, err := strconv.Atoi(tok)
+			if err != nil || n < 1 || n > total {
+				return cliConflictAction{}, fmt.Errorf("无效的文件编号 %q（有效范围: 1-%d）", tok, total)
+			}
+			if !seen[n-1] {
+				seen[n-1] = true
+				indices = append(indices, n-1)
+			}
+		}
+	}
+	if len(indices) == 0 {
+		return cliConflictAction{}, fmt.Errorf("请指定至少一个有效的文件编号（1-%d）或 all", total)
+	}
+	return cliConflictAction{Kind: kind, Indices: indices}, nil
+}
+
+type cliConflictItem struct {
+	File         conflict.ConflictFile
+	Status       gitutil.FileStatus
+	StageEntries []gitutil.IndexStageEntry
+	Existed      bool
+	Perm         os.FileMode
+	RawBytes     []byte
+	Resolved     bool
+	Strategy     string // ours / theirs / delete / ai / unity / manual
+}
+
+func captureCLIConflictItems(repo *gitutil.Repo, targets []conflict.ConflictFile) []*cliConflictItem {
+	allStages, _ := repo.UnmergedStageEntries("")
+	stageByPath := make(map[string][]gitutil.IndexStageEntry)
+	for _, e := range allStages {
+		k := filepath.ToSlash(e.Path)
+		stageByPath[k] = append(stageByPath[k], e)
+	}
+
+	items := make([]*cliConflictItem, 0, len(targets))
+	for _, cf := range targets {
+		norm := filepath.ToSlash(cf.Path)
+		absPath := filepath.Join(repo.Dir, filepath.FromSlash(norm))
+		var raw []byte
+		existed := false
+		perm := os.FileMode(0o644)
+		if info, err := os.Stat(absPath); err == nil && !info.IsDir() {
+			perm = info.Mode().Perm()
+			if data, rerr := os.ReadFile(absPath); rerr == nil {
+				raw = data
+				existed = true
+			}
+		}
+		items = append(items, &cliConflictItem{
+			File: cf,
+			Status: gitutil.FileStatus{
+				Path:       cf.Path,
+				StatusCode: cf.StatusCode,
+				Conflicted: true,
+			},
+			StageEntries: stageByPath[norm],
+			Existed:      existed,
+			Perm:         perm,
+			RawBytes:     raw,
+		})
+	}
+	return items
+}
+
+func restoreCLIConflictItem(repo *gitutil.Repo, unitySt unity.Status, item *cliConflictItem) error {
+	norm := filepath.ToSlash(item.File.Path)
+	absPath := filepath.Join(repo.Dir, filepath.FromSlash(norm))
+	if len(item.StageEntries) > 0 {
+		if err := repo.RestoreConflictIndex(norm, item.StageEntries); err != nil {
+			return err
+		}
+		if item.Existed {
+			if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+				return err
+			}
+			perm := item.Perm
+			if perm == 0 {
+				perm = 0o644
+			}
+			if err := os.WriteFile(absPath, item.RawBytes, perm); err != nil {
+				return err
+			}
+		} else {
+			if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	} else {
+		if err := repo.RestoreConflictFallback(norm); err != nil {
+			return err
+		}
+	}
+	if reloaded, err := conflict.LoadConflictFile(repo, item.Status); err == nil {
+		list := []conflict.ConflictFile{reloaded}
+		conflict.AnnotateUnityAssets(list, unitySt)
+		item.File = list[0]
+	}
+	item.Resolved = false
+	item.Strategy = ""
+	return nil
+}
+
+func cliStrategyLabel(strategy string) string {
+	switch strategy {
+	case "ours":
+		return "保留本地(Ours)"
+	case "theirs":
+		return "保留传入(Theirs)"
+	case "delete":
+		return "已删除"
+	case "ai":
+		return "AI 合并"
+	case "unity":
+		return "Unity 合并"
+	default:
+		return "手动应用"
+	}
+}
+
+func printCLIConflictTable(items []*cliConflictItem, meta gitutil.ConflictContextMeta, unitySt unity.Status) {
+	unresolved := 0
+	for _, it := range items {
+		if !it.Resolved {
+			unresolved++
+		}
+	}
+	line := ui.Dim("────────────────────────────────────────────────────────────────────")
+	fmt.Fprintf(os.Stderr, "\n%s 冲突文件清单（操作: %s | 未解决 %d / 共 %d）\n",
+		ui.Cyan("冲突解决:"), ui.Bold(string(meta.Operation)), unresolved, len(items))
+	if meta.OursHead != "" || meta.TheirsHead != "" {
+		fmt.Fprintf(os.Stderr, "%s 本地(Ours): %s  |  传入(Theirs): %s\n",
+			ui.Dim("分支状态:"), defaultDisplay(meta.OursHead, meta.Branch), defaultDisplay(meta.TheirsHead, meta.TheirsLabel))
+	}
+	fmt.Fprintln(os.Stderr, line)
+	for i, it := range items {
+		cf := it.File
+		var stateTag string
+		if it.Resolved {
+			stateTag = ui.Green(fmt.Sprintf("[已解决: %s]", cliStrategyLabel(it.Strategy)))
+		} else {
+			stateTag = ui.Yellow("[未解决]")
+		}
+		var detail string
+		if cf.IsBinary {
+			detail = "二进制"
+		} else if cf.IsDeleteMod && len(cf.Hunks) == 0 {
+			if !cf.HasOurs && cf.HasTheirs {
+				detail = "本地删除 / 传入修改"
+			} else if cf.HasOurs && !cf.HasTheirs {
+				detail = "本地修改 / 传入删除"
+			} else {
+				detail = "删除/修改冲突"
+			}
+		} else {
+			detail = fmt.Sprintf("%d 处冲突", len(cf.Hunks))
+		}
+		if cf.IsUnityAsset {
+			detail += " · " + cf.UnityAssetLabel
+		}
+		fmt.Fprintf(os.Stderr, "  %s  %-22s %s  %s  %s\n",
+			ui.Bold(fmt.Sprintf("#%d", i+1)),
+			stateTag,
+			ui.Red(cf.StatusCode),
+			cf.Path,
+			ui.Dim("("+detail+")"),
+		)
+	}
+	fmt.Fprintln(os.Stderr, line)
+	unityHint := ""
+	if unitySt.IsUnityProject && unitySt.Ready {
+		unityHint = "  " + ui.Cyan("[u 编号] Unity合并")
+	}
+	if unresolved > 0 {
+		fmt.Fprintf(os.Stderr, "%s %s  %s  %s  %s%s  %s  %s  %s\n",
+			ui.Bold("指令:"),
+			ui.Green("[编号/Enter] 逐文件选择"),
+			ui.Cyan("[o 编号|all] 保留本地"),
+			ui.Cyan("[t 编号|all] 保留传入"),
+			ui.Cyan("[a 编号] AI合并"),
+			unityHint,
+			ui.Cyan("[d 编号] 删除"),
+			ui.Yellow("[r 编号|all] 撤销"),
+			ui.Yellow("[q] 退出"),
+		)
+	} else {
+		fmt.Fprintf(os.Stderr, "%s %s  %s  %s\n",
+			ui.Bold("已全部解决:"),
+			ui.Green("[Enter/f] 完成收尾"),
+			ui.Yellow("[r 编号|all] 撤销重选"),
+			ui.Yellow("[q] 退出"),
+		)
+	}
+}
+
+func runResolveWorkflowInteractive(
+	ctx context.Context,
+	repo *gitutil.Repo,
+	cfg config.Config,
+	unitySt unity.Status,
+	meta gitutil.ConflictContextMeta,
+	targets []conflict.ConflictFile,
+	ensureLLMClient func() (*llm.Client, error),
+) error {
+	reader := bufio.NewReader(os.Stdin)
+	items := captureCLIConflictItems(repo, targets)
+
+	for {
+		printCLIConflictTable(items, meta, unitySt)
+		input, perr := promptLine(reader, os.Stderr, "> ")
+		if perr != nil {
+			if errors.Is(perr, io.EOF) {
+				return nil
+			}
+			return perr
+		}
+
+		act, aerr := parseCLIConflictAction(input, len(items))
+		if aerr != nil {
+			fmt.Fprintf(os.Stderr, "%s %v\n", ui.Yellow("提示:"), aerr)
+			continue
+		}
+
+		switch act.Kind {
+		case "quit":
+			fmt.Fprintln(os.Stderr, "已退出冲突解决流程。")
+			return nil
+
+		case "finish":
+			remaining, _ := repo.ConflictFilePaths()
+			if len(remaining) > 0 {
+				fmt.Fprintf(os.Stderr, "%s 仍有 %d 个冲突文件未解决，请先处理全部冲突。\n", ui.Yellow("提示:"), len(remaining))
+				continue
+			}
+			if meta.Operation != gitutil.ConflictOpNone && meta.Operation != gitutil.ConflictOpManual {
+				return promptFinishConflictOp(repo, meta, reader)
+			}
+			fmt.Fprintln(os.Stderr, ui.Green("✔ 所有冲突文件已解决并暂存。"))
+			return nil
+
+		case "next":
+			nextIdx := -1
+			for i, it := range items {
+				if !it.Resolved {
+					nextIdx = i
+					break
+				}
+			}
+			if nextIdx < 0 {
+				if meta.Operation != gitutil.ConflictOpNone && meta.Operation != gitutil.ConflictOpManual {
+					return promptFinishConflictOp(repo, meta, reader)
+				}
+				fmt.Fprintln(os.Stderr, ui.Green("✔ 所有冲突文件已解决并暂存。"))
+				return nil
+			}
+			quit, herr := handleSingleFileMenuCLI(ctx, repo, cfg, unitySt, meta, items[nextIdx], ensureLLMClient, reader)
+			if herr != nil {
+				return herr
+			}
+			if quit {
+				return nil
+			}
+
+		case "select":
+			it := items[act.Indices[0]]
+			if it.Resolved {
+				fmt.Fprintf(os.Stderr, "%s #%d %s 已通过「%s」解决。如需重选，请先输入 `r %d` 撤销。\n",
+					ui.Yellow("提示:"), act.Indices[0]+1, it.File.Path, cliStrategyLabel(it.Strategy), act.Indices[0]+1)
+				continue
+			}
+			quit, herr := handleSingleFileMenuCLI(ctx, repo, cfg, unitySt, meta, it, ensureLLMClient, reader)
+			if herr != nil {
+				return herr
+			}
+			if quit {
+				return nil
+			}
+
+		case "ours", "theirs", "delete":
+			idxs := resolveTargetIndices(items, act, false)
+			if len(idxs) == 0 {
+				fmt.Fprintln(os.Stderr, ui.Yellow("没有匹配的可处理未解决文件。"))
+				continue
+			}
+			for _, i := range idxs {
+				it := items[i]
+				if err := repo.CheckoutConflictSide(it.File.Path, act.Kind); err != nil {
+					fmt.Fprintf(os.Stderr, "%s #%d %s 失败: %v\n", ui.Red("错误:"), i+1, it.File.Path, err)
+					continue
+				}
+				it.Resolved = true
+				it.Strategy = act.Kind
+				fmt.Fprintf(os.Stderr, "%s #%d %s -> %s\n", ui.Green("✔"), i+1, it.File.Path, cliStrategyLabel(act.Kind))
+			}
+
+		case "undo":
+			idxs := resolveTargetIndices(items, act, true)
+			if len(idxs) == 0 {
+				fmt.Fprintln(os.Stderr, ui.Yellow("没有可撤销的已解决文件。"))
+				continue
+			}
+			for _, i := range idxs {
+				it := items[i]
+				if err := restoreCLIConflictItem(repo, unitySt, it); err != nil {
+					fmt.Fprintf(os.Stderr, "%s 撤销 #%d %s 失败: %v\n", ui.Red("错误:"), i+1, it.File.Path, err)
+					continue
+				}
+				fmt.Fprintf(os.Stderr, "%s 已撤销 #%d %s，恢复为未解决冲突态。\n", ui.Cyan("↺"), i+1, it.File.Path)
+			}
+
+		case "ai":
+			idxs := resolveTargetIndices(items, act, false)
+			if len(idxs) == 0 {
+				fmt.Fprintln(os.Stderr, ui.Yellow("没有匹配的可处理未解决文件。"))
+				continue
+			}
+			for _, i := range idxs {
+				quit, err := runSingleFileAIResolveCLI(ctx, repo, cfg, meta, items[i], cfg.ExtraPrompt, ensureLLMClient, reader)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "%s #%d %s AI 处理失败: %v\n", ui.Red("错误:"), i+1, items[i].File.Path, err)
+				}
+				if quit {
+					return nil
+				}
+			}
+
+		case "unity":
+			idxs := resolveTargetIndices(items, act, false)
+			if len(idxs) == 0 {
+				fmt.Fprintln(os.Stderr, ui.Yellow("没有匹配的可处理未解决文件。"))
+				continue
+			}
+			for _, i := range idxs {
+				quit, err := runSingleFileUnityResolveCLI(ctx, repo, cfg, unitySt, meta, items[i], ensureLLMClient, reader)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "%s #%d %s Unity 处理失败: %v\n", ui.Red("错误:"), i+1, items[i].File.Path, err)
+				}
+				if quit {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+func resolveTargetIndices(items []*cliConflictItem, act cliConflictAction, wantResolved bool) []int {
+	if act.All {
+		var out []int
+		for i, it := range items {
+			if it.Resolved == wantResolved {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	var out []int
+	for _, idx := range act.Indices {
+		if idx < 0 || idx >= len(items) {
+			continue
+		}
+		if items[idx].Resolved == wantResolved {
+			out = append(out, idx)
+		}
+	}
+	return out
+}
+
+func handleSingleFileMenuCLI(
+	ctx context.Context,
+	repo *gitutil.Repo,
+	cfg config.Config,
+	unitySt unity.Status,
+	meta gitutil.ConflictContextMeta,
+	item *cliConflictItem,
+	ensureLLMClient func() (*llm.Client, error),
+	reader *bufio.Reader,
+) (bool, error) {
+	cf := item.File
+	isSpecial := cf.IsBinary || (cf.IsDeleteMod && len(cf.Hunks) == 0)
+	assetHint := ""
+	if cf.IsUnityAsset {
+		assetHint = " [" + cf.UnityAssetLabel + "]"
+	}
+	fmt.Fprintf(os.Stderr, "\n%s %s (%s)%s\n", ui.Bold("▶"), ui.Yellow(cf.Path), cf.StatusCode, ui.Cyan(assetHint))
+
+	oursLabel := "[o] 保留本地(Ours)"
+	if cf.IsDeleteMod && !cf.HasOurs {
+		oursLabel = "[o] 保留本地(删除)"
+	}
+	theirsLabel := "[t] 保留传入(Theirs)"
+	if cf.IsDeleteMod && !cf.HasTheirs {
+		theirsLabel = "[t] 保留传入(删除)"
+	}
+
+	var optsText []string
+	optsText = append(optsText, ui.Cyan(oursLabel), ui.Cyan(theirsLabel))
+	if !isSpecial {
+		if cf.IsUnityAsset && unitySt.Ready {
+			optsText = append(optsText, ui.Cyan("[u] Unity智能合并"))
+		}
+		optsText = append(optsText, ui.Green("[a] AI智能合并"), ui.Cyan("[e] 编辑器修改"))
+	}
+	if cf.IsDeleteMod || cf.IsBinary {
+		optsText = append(optsText, ui.Red("[d] 删除"))
+	}
+	optsText = append(optsText, ui.Yellow("[s] 返回列表"), ui.Yellow("[q] 退出"))
+	fmt.Fprintf(os.Stderr, "%s %s\n", ui.Bold("请选择此文件的处理方式:"), strings.Join(optsText, "  "))
+
+	choice, err := promptLine(reader, os.Stderr, "> ")
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return true, nil
+		}
+		return false, err
+	}
+
+	switch strings.ToLower(strings.TrimSpace(choice)) {
+	case "o", "ours":
+		if err := repo.CheckoutConflictSide(cf.Path, "ours"); err != nil {
+			fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("失败:"), err)
+			return false, nil
+		}
+		item.Resolved = true
+		item.Strategy = "ours"
+		fmt.Fprintf(os.Stderr, "%s 已采用本地版本并暂存 %s\n", ui.Green("✔"), cf.Path)
+		return false, nil
+
+	case "t", "theirs":
+		if err := repo.CheckoutConflictSide(cf.Path, "theirs"); err != nil {
+			fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("失败:"), err)
+			return false, nil
+		}
+		item.Resolved = true
+		item.Strategy = "theirs"
+		fmt.Fprintf(os.Stderr, "%s 已采用远端版本并暂存 %s\n", ui.Green("✔"), cf.Path)
+		return false, nil
+
+	case "d", "delete":
+		if err := repo.CheckoutConflictSide(cf.Path, "delete"); err != nil {
+			fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("失败:"), err)
+			return false, nil
+		}
+		item.Resolved = true
+		item.Strategy = "delete"
+		fmt.Fprintf(os.Stderr, "%s 已删除冲突文件 %s\n", ui.Green("✔"), cf.Path)
+		return false, nil
+
+	case "u", "unity":
+		if isSpecial || !cf.IsUnityAsset {
+			fmt.Fprintln(os.Stderr, ui.Yellow("该文件不是可语义合并的 Unity YAML 资产。"))
+			return false, nil
+		}
+		return runSingleFileUnityResolveCLI(ctx, repo, cfg, unitySt, meta, item, ensureLLMClient, reader)
+
+	case "a", "ai":
+		if isSpecial {
+			fmt.Fprintln(os.Stderr, ui.Yellow("二进制或删除/修改冲突不支持 AI 文本合并，请选择 [o] / [t] / [d]。"))
+			return false, nil
+		}
+		return runSingleFileAIResolveCLI(ctx, repo, cfg, meta, item, cfg.ExtraPrompt, ensureLLMClient, reader)
+
+	case "e", "edit":
+		if isSpecial {
+			fmt.Fprintln(os.Stderr, ui.Yellow("该冲突类型不支持文本编辑。"))
+			return false, nil
+		}
+		edited, eerr := ui.EditText(cf.RawContent, gitutil.CoreEditor())
+		if eerr != nil {
+			fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("编辑失败:"), eerr)
+			return false, nil
+		}
+		if strings.TrimSpace(edited) == "" {
+			fmt.Fprintln(os.Stderr, ui.Dim("未保存内容，已返回列表。"))
+			return false, nil
+		}
+		if err := conflict.WriteAndStageResolved(repo, cf.Path, edited, cf.EOL, cf.TrailingNL, true); err != nil {
+			fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("写入被阻止:"), err)
+			return false, nil
+		}
+		item.Resolved = true
+		item.Strategy = "manual"
+		fmt.Fprintf(os.Stderr, "%s 已写入编辑结果并暂存 %s\n", ui.Green("✔"), cf.Path)
+		return false, nil
+
+	case "q", "quit":
+		fmt.Fprintln(os.Stderr, "已退出冲突解决流程。")
+		return true, nil
+
+	default:
+		return false, nil
+	}
+}
+
+func runSingleFileUnityResolveCLI(
+	ctx context.Context,
+	repo *gitutil.Repo,
+	cfg config.Config,
+	unitySt unity.Status,
+	meta gitutil.ConflictContextMeta,
+	item *cliConflictItem,
+	ensureLLMClient func() (*llm.Client, error),
+	reader *bufio.Reader,
+) (bool, error) {
+	cf := item.File
+	if !cf.IsUnityAsset {
+		fmt.Fprintf(os.Stderr, "%s %s 不是 Unity YAML 资产。\n", ui.Yellow("提示:"), cf.Path)
+		return false, nil
+	}
+	if !unitySt.Ready {
+		fmt.Fprintf(os.Stderr, "%s UnityYAMLMerge 尚未配置就绪，请先运行 `gix unity setup` 或查看 `gix unity status`。\n", ui.Yellow("警告:"))
+		return false, nil
+	}
+	spU := ui.StartSpinner(fmt.Sprintf("正在使用 UnityYAMLMerge 语义合并 %s...", cf.Path))
+	mres, uerr := unity.ResolveAsset(ctx, repo, unitySt, cf.Path)
+	spU.Stop()
+	if uerr != nil {
+		return false, uerr
+	}
+	if mres.Clean {
+		if werr := conflict.WriteAndStageResolved(repo, cf.Path, mres.MergedContent, cf.EOL, cf.TrailingNL, true); werr != nil {
+			return false, werr
+		}
+		item.Resolved = true
+		item.Strategy = "unity"
+		fmt.Fprintf(os.Stderr, "%s [UnityYAMLMerge] %s（已写入并暂存，可输入 r 撤销）\n", ui.Green("✔"), mres.Explanation)
+		return false, nil
+	}
+	extraPrompt := cfg.ExtraPrompt
+	fmt.Fprintf(os.Stderr, "%s [UnityYAMLMerge] %s\n", ui.Yellow("真冲突:"), mres.Explanation)
+	if mres.SemanticExplain != "" {
+		fmt.Fprintf(os.Stderr, "%s\n%s\n", ui.Cyan("Unity 对象/组件级变更说明:"), mres.SemanticExplain)
+		extraPrompt = strings.TrimSpace(extraPrompt + "\n\n注意：当前文件是 " + cf.UnityAssetLabel + "（Unity YAML），请保持 fileID/guid 引用完整。\nUnity 对象/组件级冲突说明：\n" + mres.SemanticExplain)
+	}
+	ans, perr := promptLine(reader, os.Stderr, "请选择后续处理: [a] 转 AI 辅助解决 / [o] 本地(Ours) / [t] 远端(Theirs) / [s] 返回列表 / [q] 退出: ")
+	if perr != nil {
+		if errors.Is(perr, io.EOF) {
+			return true, nil
+		}
+		return false, perr
+	}
+	switch strings.ToLower(strings.TrimSpace(ans)) {
+	case "o", "ours":
+		if err := repo.CheckoutConflictSide(cf.Path, "ours"); err != nil {
+			return false, err
+		}
+		item.Resolved = true
+		item.Strategy = "ours"
+		fmt.Fprintf(os.Stderr, "%s 已采用本地版本并暂存 %s\n", ui.Green("✔"), cf.Path)
+		return false, nil
+	case "t", "theirs":
+		if err := repo.CheckoutConflictSide(cf.Path, "theirs"); err != nil {
+			return false, err
+		}
+		item.Resolved = true
+		item.Strategy = "theirs"
+		fmt.Fprintf(os.Stderr, "%s 已采用远端版本并暂存 %s\n", ui.Green("✔"), cf.Path)
+		return false, nil
+	case "q", "quit":
+		fmt.Fprintln(os.Stderr, "已退出冲突解决流程。")
+		return true, nil
+	case "a", "ai":
+		return runSingleFileAIResolveCLI(ctx, repo, cfg, meta, item, extraPrompt, ensureLLMClient, reader)
+	default:
+		return false, nil
+	}
+}
+
+func runSingleFileAIResolveCLI(
+	ctx context.Context,
+	repo *gitutil.Repo,
+	cfg config.Config,
+	meta gitutil.ConflictContextMeta,
+	item *cliConflictItem,
+	extraPrompt string,
+	ensureLLMClient func() (*llm.Client, error),
+	reader *bufio.Reader,
+) (bool, error) {
+	cf := item.File
+	if cf.IsBinary || (cf.IsDeleteMod && len(cf.Hunks) == 0) {
+		return false, errors.New("二进制或删除/修改冲突不支持 AI 文本合并")
+	}
+	llmClient, cerr := ensureLLMClient()
+	if cerr != nil {
+		return false, cerr
+	}
+	resolveOpts := conflict.ResolveOptions{
+		Language:         cfg.Language,
+		ExtraPrompt:      extraPrompt,
+		MaxFullFileRunes: cfg.MaxDiffChars,
+	}
+	sp := ui.StartSpinner(fmt.Sprintf("正在调用大模型分析并解决 %s (%d 处冲突)...", cf.Path, len(cf.Hunks)))
+	outcome, rerr := conflict.ResolveFileWithAI(ctx, llmClient, cf, meta, resolveOpts)
+	sp.Stop()
+	if rerr != nil {
+		return false, rerr
+	}
+
+	for {
+		printConflictOutcomeCLI(outcome)
+		fmt.Fprintf(os.Stderr, "%s %s  %s  %s  %s  %s  %s  %s\n",
+			ui.Bold("请选择:"),
+			ui.Green("[Enter/a] 应用并暂存"),
+			ui.Cyan("[f] 提要求重写"),
+			ui.Cyan("[o] 采用本地"),
+			ui.Cyan("[t] 采用远端"),
+			ui.Cyan("[e] 编辑器修改"),
+			ui.Yellow("[s] 返回列表"),
+			ui.Yellow("[q] 退出"),
+		)
+		choice, perr := promptLine(reader, os.Stderr, "> ")
+		if perr != nil {
+			if errors.Is(perr, io.EOF) {
+				return true, nil
+			}
+			return false, perr
+		}
+
+		switch strings.ToLower(strings.TrimSpace(choice)) {
+		case "", "a", "y", "yes", "apply":
+			if err := conflict.WriteAndStageResolved(repo, cf.Path, outcome.ResolvedContent, cf.EOL, cf.TrailingNL, true); err != nil {
+				fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("写入被阻止:"), err)
+				continue
+			}
+			item.Resolved = true
+			item.Strategy = "ai"
+			fmt.Fprintf(os.Stderr, "%s 已写入并暂存 %s\n", ui.Green("✔"), cf.Path)
+			return false, nil
+
+		case "f", "feedback":
+			fb, ferr := promptLine(reader, os.Stderr, "请输入需要大模型调整的要求: ")
+			if ferr != nil {
+				return false, ferr
+			}
+			fb = strings.TrimSpace(fb)
+			if fb == "" {
+				continue
+			}
+			sp2 := ui.StartSpinner("正在按要求重新合并...")
+			nextOut, nerr := conflict.ResolveFileWithAI(ctx, llmClient, cf, meta, conflict.ResolveOptions{
+				Language:         cfg.Language,
+				ExtraPrompt:      extraPrompt,
+				MaxFullFileRunes: cfg.MaxDiffChars,
+				Feedback:         fb,
+				PreviousContent:  outcome.ResolvedContent,
+				PreviousExplain:  outcome.Explanation,
+			})
+			sp2.Stop()
+			if nerr != nil {
+				fmt.Fprintf(os.Stderr, "%s 重写失败: %v\n", ui.Red("错误:"), nerr)
+				continue
+			}
+			outcome = nextOut
+
+		case "o", "ours":
+			if err := repo.CheckoutConflictSide(cf.Path, "ours"); err != nil {
+				fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("失败:"), err)
+				continue
+			}
+			item.Resolved = true
+			item.Strategy = "ours"
+			fmt.Fprintf(os.Stderr, "%s 已采用本地版本并暂存 %s\n", ui.Green("✔"), cf.Path)
+			return false, nil
+
+		case "t", "theirs":
+			if err := repo.CheckoutConflictSide(cf.Path, "theirs"); err != nil {
+				fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("失败:"), err)
+				continue
+			}
+			item.Resolved = true
+			item.Strategy = "theirs"
+			fmt.Fprintf(os.Stderr, "%s 已采用远端版本并暂存 %s\n", ui.Green("✔"), cf.Path)
+			return false, nil
+
+		case "e", "edit":
+			edited, eerr := ui.EditText(outcome.ResolvedContent, gitutil.CoreEditor())
+			if eerr != nil {
+				fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("编辑失败:"), eerr)
+				continue
+			}
+			if edited != "" {
+				outcome.ResolvedContent = edited
+				outcome.Diff = conflict.ComputeLineDiff(cf.RawContent, edited, 3)
+				outcome.Warning = ""
+				if conflict.HasConflictMarkers(edited) {
+					outcome.Warning = "编辑结果中仍残留冲突标记"
+				}
+			}
+
+		case "s", "skip":
+			return false, nil
+
+		case "q", "quit":
+			fmt.Fprintln(os.Stderr, "已退出冲突解决流程。")
+			return true, nil
+
+		default:
+			fmt.Fprintln(os.Stderr, ui.Yellow("无效选项，请输入 a / f / o / t / e / s / q。"))
+		}
+	}
+}
+
+// runResolveWorkflowAuto 保留显式 --yes / 非交互管道模式下的自动解决流程。
+func runResolveWorkflowAuto(
+	ctx context.Context,
+	repo *gitutil.Repo,
+	cfg config.Config,
+	unitySt unity.Status,
+	meta gitutil.ConflictContextMeta,
+	targets []conflict.ConflictFile,
+	ensureLLMClient func() (*llm.Client, error),
+	autoYes bool,
+) error {
 	unityTag := ""
 	if unitySt.IsUnityProject {
 		if unitySt.Ready {
@@ -317,7 +1112,7 @@ func runResolveWorkflow(repo *gitutil.Repo, opts resolveCLIOptions) error {
 			unityTag = " | Unity Smart Merge: 未配置"
 		}
 	}
-	fmt.Fprintf(os.Stderr, "%s 检测到 %d 个冲突文件（操作: %s | 模型: %s%s）\n",
+	fmt.Fprintf(os.Stderr, "%s 自动模式检测到 %d 个冲突文件（操作: %s | 模型: %s%s）\n",
 		ui.Cyan("冲突解决:"), len(targets), ui.Bold(string(meta.Operation)), ui.Bold(cfg.Model), unityTag)
 
 	for idx, cf := range targets {
@@ -328,96 +1123,27 @@ func runResolveWorkflow(repo *gitutil.Repo, opts resolveCLIOptions) error {
 		fmt.Fprintf(os.Stderr, "\n%s [%d/%d] %s (%s)%s\n",
 			ui.Bold("▶"), idx+1, len(targets), ui.Yellow(cf.Path), cf.StatusCode, ui.Cyan(assetHint))
 
-		// 二进制或删除/修改冲突单独引导
 		if cf.IsBinary || (cf.IsDeleteMod && len(cf.Hunks) == 0) {
-			if opts.autoYes || !ui.IsTerminal(os.Stdin) {
-				fmt.Fprintf(os.Stderr, "%s %s 属于特殊冲突（%s），自动模式已跳过，请手动确认。\n",
-					ui.Yellow("跳过:"), cf.Path, cf.StatusCode)
-				continue
-			}
-			ans, perr := promptLine(reader, os.Stderr, "请选择处理方式: [o] 本地(Ours) / [t] 远端(Theirs) / [d] 删除 / [s] 跳过: ")
-			if perr != nil {
-				return perr
-			}
-			switch strings.ToLower(strings.TrimSpace(ans)) {
-			case "o", "ours":
-				if err := repo.CheckoutConflictSide(cf.Path, "ours"); err != nil {
-					return err
-				}
-				fmt.Fprintln(os.Stderr, ui.Green("✔ 已采用本地版本并暂存。"))
-			case "t", "theirs":
-				if err := repo.CheckoutConflictSide(cf.Path, "theirs"); err != nil {
-					return err
-				}
-				fmt.Fprintln(os.Stderr, ui.Green("✔ 已采用远端版本并暂存。"))
-			case "d", "delete":
-				if err := repo.CheckoutConflictSide(cf.Path, "delete"); err != nil {
-					return err
-				}
-				fmt.Fprintln(os.Stderr, ui.Green("✔ 已删除冲突文件。"))
-			default:
-				fmt.Fprintln(os.Stderr, ui.Dim("已跳过该文件。"))
-			}
+			fmt.Fprintf(os.Stderr, "%s %s 属于特殊冲突（%s），自动模式已跳过，请手动确认。\n",
+				ui.Yellow("跳过:"), cf.Path, cf.StatusCode)
 			continue
 		}
 
-		// Unity 资产自动路由：已配置就绪时优先走 UnityYAMLMerge 语义合并（干净合并直接自动应用并暂存）
-		extraPrompt := cfg.ExtraPrompt
-		if cf.IsUnityAsset {
-			if unitySt.Ready {
-				spU := ui.StartSpinner(fmt.Sprintf("正在使用 UnityYAMLMerge 语义合并 %s...", cf.Path))
-				mres, uerr := unity.ResolveAsset(ctx, repo, unitySt, cf.Path)
-				spU.Stop()
-				if uerr != nil {
-					fmt.Fprintf(os.Stderr, "%s UnityYAMLMerge 处理失败: %v\n", ui.Yellow("提示:"), uerr)
-				} else if mres.Clean {
-					if werr := conflict.WriteAndStageResolved(repo, cf.Path, mres.MergedContent, cf.EOL, cf.TrailingNL, true); werr != nil {
-						return werr
-					}
-					fmt.Fprintf(os.Stderr, "%s [UnityYAMLMerge] %s（已自动写入并暂存）\n", ui.Green("✔"), mres.Explanation)
-					continue
-				} else if mres.HasConflicts {
-					fmt.Fprintf(os.Stderr, "%s [UnityYAMLMerge] %s\n", ui.Yellow("真冲突:"), mres.Explanation)
-					if mres.SemanticExplain != "" {
-						fmt.Fprintf(os.Stderr, "%s\n%s\n", ui.Cyan("Unity 对象/组件级变更说明:"), mres.SemanticExplain)
-						extraPrompt = strings.TrimSpace(extraPrompt + "\n\n注意：当前文件是 " + cf.UnityAssetLabel + "（Unity YAML），请保持 fileID/guid 引用完整。\nUnity 对象/组件级冲突说明：\n" + mres.SemanticExplain)
-					}
-					if opts.autoYes || !ui.IsTerminal(os.Stdin) {
-						fmt.Fprintf(os.Stderr, "%s %s 存在同属性语义冲突，自动模式已跳过，请在终端交互或 GUI 中确认。\n", ui.Yellow("跳过:"), cf.Path)
-						continue
-					}
-					ans, perr := promptLine(reader, os.Stderr, "请选择后续处理: [a] 转 AI 辅助解决 / [o] 本地(Ours) / [t] 远端(Theirs) / [s] 跳过 / [q] 退出: ")
-					if perr != nil {
-						if errors.Is(perr, io.EOF) {
-							return nil
-						}
-						return perr
-					}
-					switch strings.ToLower(strings.TrimSpace(ans)) {
-					case "o", "ours":
-						if err := repo.CheckoutConflictSide(cf.Path, "ours"); err != nil {
-							return err
-						}
-						fmt.Fprintf(os.Stderr, "%s 已采用本地版本并暂存 %s\n", ui.Green("✔"), cf.Path)
-						continue
-					case "t", "theirs":
-						if err := repo.CheckoutConflictSide(cf.Path, "theirs"); err != nil {
-							return err
-						}
-						fmt.Fprintf(os.Stderr, "%s 已采用远端版本并暂存 %s\n", ui.Green("✔"), cf.Path)
-						continue
-					case "q", "quit":
-						fmt.Fprintln(os.Stderr, "已退出冲突解决流程。")
-						return nil
-					case "", "a", "ai":
-						// 继续走下方 AI 辅助解决（已注入 Unity 语义说明）
-					default:
-						fmt.Fprintln(os.Stderr, ui.Dim("已跳过 "+cf.Path))
-						continue
-					}
+		if cf.IsUnityAsset && unitySt.Ready {
+			spU := ui.StartSpinner(fmt.Sprintf("正在使用 UnityYAMLMerge 语义合并 %s...", cf.Path))
+			mres, uerr := unity.ResolveAsset(ctx, repo, unitySt, cf.Path)
+			spU.Stop()
+			if uerr != nil {
+				fmt.Fprintf(os.Stderr, "%s UnityYAMLMerge 处理失败: %v\n", ui.Yellow("提示:"), uerr)
+			} else if mres.Clean {
+				if werr := conflict.WriteAndStageResolved(repo, cf.Path, mres.MergedContent, cf.EOL, cf.TrailingNL, true); werr != nil {
+					return werr
 				}
-			} else {
-				fmt.Fprintf(os.Stderr, "%s 检测到 Unity 资产冲突但 UnityYAMLMerge 尚未配置就绪，建议先运行 `gix unity setup` 或查看 `gix unity status`。\n", ui.Yellow("警告:"))
+				fmt.Fprintf(os.Stderr, "%s [UnityYAMLMerge] %s（已自动写入并暂存）\n", ui.Green("✔"), mres.Explanation)
+				continue
+			} else if mres.HasConflicts {
+				fmt.Fprintf(os.Stderr, "%s %s 存在同属性语义冲突，自动模式已跳过，请在终端交互或 GUI 中确认。\n", ui.Yellow("跳过:"), cf.Path)
+				continue
 			}
 		}
 
@@ -425,159 +1151,40 @@ func runResolveWorkflow(repo *gitutil.Repo, opts resolveCLIOptions) error {
 		if cerr != nil {
 			return cerr
 		}
-
-		resolveOpts := conflict.ResolveOptions{
-			Language:         cfg.Language,
-			ExtraPrompt:      extraPrompt,
-			MaxFullFileRunes: cfg.MaxDiffChars,
-		}
 		sp := ui.StartSpinner(fmt.Sprintf("正在调用大模型分析并解决 %s (%d 处冲突)...", cf.Path, len(cf.Hunks)))
-		outcome, rerr := conflict.ResolveFileWithAI(ctx, llmClient, cf, meta, resolveOpts)
+		outcome, rerr := conflict.ResolveFileWithAI(ctx, llmClient, cf, meta, conflict.ResolveOptions{
+			Language:         cfg.Language,
+			ExtraPrompt:      cfg.ExtraPrompt,
+			MaxFullFileRunes: cfg.MaxDiffChars,
+		})
 		sp.Stop()
 		if rerr != nil {
 			fmt.Fprintf(os.Stderr, "%s AI 解决 %s 失败: %v\n", ui.Red("错误:"), cf.Path, rerr)
-			if opts.autoYes {
-				continue
-			}
-		}
-
-		if opts.autoYes {
-			if outcome.Warning != "" {
-				fmt.Fprintf(os.Stderr, "%s %s: %s（已跳过写入）\n", ui.Yellow("警告:"), cf.Path, outcome.Warning)
-				continue
-			}
-			if err := conflict.WriteAndStageResolved(repo, cf.Path, outcome.ResolvedContent, cf.EOL, cf.TrailingNL, true); err != nil {
-				return err
-			}
-			fmt.Fprintf(os.Stderr, "%s 已自动应用并暂存: %s\n", ui.Green("✔"), cf.Path)
 			continue
 		}
-
-		// 交互式确认循环
-		for {
-			printConflictOutcomeCLI(outcome)
-			fmt.Fprintf(os.Stderr, "%s %s  %s  %s  %s  %s  %s  %s\n",
-				ui.Bold("请选择:"),
-				ui.Green("[Enter/a] 应用并暂存"),
-				ui.Cyan("[f] 提要求重写"),
-				ui.Cyan("[o] 采用本地"),
-				ui.Cyan("[t] 采用远端"),
-				ui.Cyan("[e] 编辑器修改"),
-				ui.Yellow("[s] 跳过"),
-				ui.Yellow("[q] 退出"),
-			)
-			choice, perr := promptLine(reader, os.Stderr, "> ")
-			if perr != nil {
-				if errors.Is(perr, io.EOF) {
-					return nil
-				}
-				return perr
-			}
-
-			doneFile := false
-			switch strings.ToLower(strings.TrimSpace(choice)) {
-			case "", "a", "y", "yes", "apply":
-				if err := conflict.WriteAndStageResolved(repo, cf.Path, outcome.ResolvedContent, cf.EOL, cf.TrailingNL, true); err != nil {
-					fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("写入被阻止:"), err)
-					continue
-				}
-				fmt.Fprintf(os.Stderr, "%s 已写入并暂存 %s\n", ui.Green("✔"), cf.Path)
-				doneFile = true
-
-			case "f", "feedback":
-				fb, ferr := promptLine(reader, os.Stderr, "请输入需要大模型调整的要求: ")
-				if ferr != nil {
-					return ferr
-				}
-				fb = strings.TrimSpace(fb)
-				if fb == "" {
-					continue
-				}
-				sp2 := ui.StartSpinner("正在按要求重新合并...")
-				nextOut, nerr := conflict.ResolveFileWithAI(ctx, llmClient, cf, meta, conflict.ResolveOptions{
-					Language:         cfg.Language,
-					ExtraPrompt:      extraPrompt,
-					MaxFullFileRunes: cfg.MaxDiffChars,
-					Feedback:         fb,
-					PreviousContent:  outcome.ResolvedContent,
-					PreviousExplain:  outcome.Explanation,
-				})
-				sp2.Stop()
-				if nerr != nil {
-					fmt.Fprintf(os.Stderr, "%s 重写失败: %v\n", ui.Red("错误:"), nerr)
-					continue
-				}
-				outcome = nextOut
-
-			case "o", "ours":
-				if err := repo.CheckoutConflictSide(cf.Path, "ours"); err != nil {
-					fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("失败:"), err)
-					continue
-				}
-				fmt.Fprintf(os.Stderr, "%s 已采用本地版本并暂存 %s\n", ui.Green("✔"), cf.Path)
-				doneFile = true
-
-			case "t", "theirs":
-				if err := repo.CheckoutConflictSide(cf.Path, "theirs"); err != nil {
-					fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("失败:"), err)
-					continue
-				}
-				fmt.Fprintf(os.Stderr, "%s 已采用远端版本并暂存 %s\n", ui.Green("✔"), cf.Path)
-				doneFile = true
-
-			case "e", "edit":
-				edited, eerr := ui.EditText(outcome.ResolvedContent, gitutil.CoreEditor())
-				if eerr != nil {
-					fmt.Fprintf(os.Stderr, "%s %v\n", ui.Red("编辑失败:"), eerr)
-					continue
-				}
-				if edited != "" {
-					outcome.ResolvedContent = edited
-					outcome.Diff = conflict.ComputeLineDiff(cf.RawContent, edited, 3)
-					outcome.Warning = ""
-					if conflict.HasConflictMarkers(edited) {
-						outcome.Warning = "编辑结果中仍残留冲突标记"
-					}
-				}
-
-			case "s", "skip":
-				fmt.Fprintln(os.Stderr, ui.Dim("已跳过 "+cf.Path))
-				doneFile = true
-
-			case "q", "quit":
-				fmt.Fprintln(os.Stderr, "已退出冲突解决流程。")
-				return nil
-
-			default:
-				fmt.Fprintln(os.Stderr, ui.Yellow("无效选项，请输入 a / f / o / t / e / s / q。"))
-			}
-
-			if doneFile {
-				break
-			}
+		if outcome.Warning != "" {
+			fmt.Fprintf(os.Stderr, "%s %s: %s（已跳过写入）\n", ui.Yellow("警告:"), cf.Path, outcome.Warning)
+			continue
 		}
+		if err := conflict.WriteAndStageResolved(repo, cf.Path, outcome.ResolvedContent, cf.EOL, cf.TrailingNL, true); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "%s 已自动应用并暂存: %s\n", ui.Green("✔"), cf.Path)
 	}
 
-	// 检查是否全部解决并引导收尾
 	remaining, _ := repo.ConflictFilePaths()
-	if len(remaining) == 0 && meta.Operation != gitutil.ConflictOpNone && meta.Operation != gitutil.ConflictOpManual {
-		if opts.autoYes {
-			out, hasMore, cerr := repo.ContinueOperation(ctx, "")
-			if cerr != nil {
-				return cerr
-			}
-			if out != "" {
-				fmt.Fprintln(os.Stderr, ui.Dim(out))
-			}
-			if hasMore {
-				fmt.Fprintln(os.Stderr, ui.Yellow("检测到下一轮变基冲突，请再次运行 `gix resolve`。"))
-			} else {
-				fmt.Fprintln(os.Stderr, ui.Green("✔ 已自动完成冲突收尾操作！"))
-			}
-			return nil
+	if autoYes && len(remaining) == 0 && meta.Operation != gitutil.ConflictOpNone && meta.Operation != gitutil.ConflictOpManual {
+		out, hasMore, cerr := repo.ContinueOperation(ctx, "")
+		if cerr != nil {
+			return cerr
 		}
-		if ui.IsTerminal(os.Stdin) {
-			return promptFinishConflictOp(repo, meta, reader)
+		if out != "" {
+			fmt.Fprintln(os.Stderr, ui.Dim(out))
+		}
+		if hasMore {
+			fmt.Fprintln(os.Stderr, ui.Yellow("检测到下一轮变基冲突，请再次运行 `gix resolve`。"))
+		} else {
+			fmt.Fprintln(os.Stderr, ui.Green("✔ 已自动完成冲突收尾操作！"))
 		}
 	}
 	return nil
