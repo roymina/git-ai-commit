@@ -68,7 +68,16 @@ func TestDetectUnityProjectRootAndSubdir(t *testing.T) {
 	// 创建一个假的 UnityYAMLMerge 占位文件并写入仓库局部 git config
 	fakeYM := filepath.Join(dir, "tools", "UnityYAMLMerge.exe")
 	writeTestFile(t, fakeYM, "stub")
+	// 缺少 --force 时 MergeDriverReady 应为 false，提醒用户重新配置
 	if err := repo.ConfigSetLocal("merge.unityyamlmerge.driver", "'"+filepath.ToSlash(fakeYM)+"' merge -h -p --fallback none %O %B %A %A"); err != nil {
+		t.Fatal(err)
+	}
+	stNoForce := Detect(context.Background(), repo)
+	if stNoForce.MergeDriverReady {
+		t.Fatalf("缺少 --force 时 MergeDriverReady 应为 false")
+	}
+
+	if err := repo.ConfigSetLocal("merge.unityyamlmerge.driver", "'"+filepath.ToSlash(fakeYM)+"' merge -h -p --force --fallback none %O %B %A %A"); err != nil {
 		t.Fatal(err)
 	}
 	if err := repo.ConfigSetLocal("mergetool.unityyamlmerge.cmd", "'"+filepath.ToSlash(fakeYM)+"' merge -p \"$BASE\" \"$REMOTE\" \"$LOCAL\" \"$MERGED\""); err != nil {
@@ -204,10 +213,11 @@ func TestResolveAssetWithMockYAMLMerge(t *testing.T) {
 	_ = mergeCmd.Run()
 
 	// 1. 测试退出码 0（干净语义合并）且校验参数顺序：<base> <theirs> <ours> <dest>
-	// 调用格式: mock merge -h -p --fallback none <base> <theirs> <ours> <dest>
-	// 对应 %1=merge %2=-h %3=-p %4=--fallback %5=none %6=base %7=theirs %8=ours %9=dest
+	// 调用格式: mock merge -h -p --force --fallback none <base> <theirs> <ours> <dest>
+	// shift 一次后：%6=base %7=theirs %8=ours %9=dest
 	cleanBat := filepath.Join(t.TempDir(), "mock_clean.cmd")
 	writeTestFile(t, cleanBat, "@echo off\r\n"+
+		"shift\r\n"+
 		"type \"%~7\" > \"%~9\"\r\n"+
 		"echo #merged-clean >> \"%~9\"\r\n"+
 		"exit /b 0\r\n")

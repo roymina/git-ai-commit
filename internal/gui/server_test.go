@@ -346,8 +346,10 @@ func TestGUIServerUnityFlow(t *testing.T) {
 	_ = mergeCmd.Run()
 
 	// 在仓库局部配置指向 mock UnityYAMLMerge 脚本（合并后退出码 0）
+	// 调用格式: mock merge -h -p --force --fallback none <base> <theirs> <ours> <dest>（shift 一次后 %9 为 dest）
 	mockYM := filepath.Join(t.TempDir(), "UnityYAMLMerge.cmd")
 	if err := os.WriteFile(mockYM, []byte("@echo off\r\n"+
+		"shift\r\n"+
 		"echo %%YAML 1.1> \"%~9\"\r\n"+
 		"echo --- !u!1 ^&100>> \"%~9\"\r\n"+
 		"echo GameObject:>> \"%~9\"\r\n"+

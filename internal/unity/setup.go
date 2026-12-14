@@ -113,7 +113,7 @@ func SetupWithCLI(ctx context.Context, repo *gitutil.Repo, opts SetupOptions) (S
 
 	// 步骤 2：确保仓库局部 .git/config 完整写入 merge driver 与 mergetool（不污染全局 ~/.gitconfig）
 	slashYM := filepath.ToSlash(filepath.Clean(ymPath))
-	driverCmd := fmt.Sprintf("'%s' merge -h -p --fallback none %%O %%B %%A %%A", slashYM)
+	driverCmd := fmt.Sprintf("'%s' merge -h -p --force --fallback none %%O %%B %%A %%A", slashYM)
 	mergetoolCmd := fmt.Sprintf("'%s' merge -p \"$BASE\" \"$REMOTE\" \"$LOCAL\" \"$MERGED\"", slashYM)
 
 	cfgPairs := [][2]string{

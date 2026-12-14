@@ -100,13 +100,13 @@ func ResolveAsset(ctx context.Context, repo *gitutil.Repo, st Status, relPath st
 		return MergeResult{}, fmt.Errorf("写入 Ours 临时文件失败: %w", err)
 	}
 
-	// UnityYAMLMerge 参数规范：merge -h -p --fallback none <base> <left(theirs/REMOTE)> <right(ours/LOCAL)> <dest(MERGED)>
+	// UnityYAMLMerge 参数规范：merge -h -p --force --fallback none <base> <left(theirs/REMOTE)> <right(ours/LOCAL)> <dest(MERGED)>
 	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(
 		cctx,
 		st.YAMLMergePath,
-		"merge", "-h", "-p", "--fallback", "none",
+		"merge", "-h", "-p", "--force", "--fallback", "none",
 		baseFile, theirsFile, oursFile, mergedFile,
 	)
 	if st.ProjectRoot != "" {
@@ -165,6 +165,13 @@ func ResolveAsset(ctx context.Context, repo *gitutil.Repo, st Status, relPath st
 		if st.CLIInstalled {
 			if exp, eerr := ExplainConflict(ctx, repo, st, relPath); eerr == nil && exp.Available {
 				semExplain = exp.Summary
+			}
+		}
+		if rawOut != "" {
+			if semExplain == "" {
+				semExplain = rawOut
+			} else if strings.Contains(rawOut, "Conflicts:") {
+				semExplain = semExplain + "\n\n[UnityYAMLMerge 冲突字段详情]\n" + rawOut
 			}
 		}
 

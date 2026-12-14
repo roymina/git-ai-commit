@@ -64,6 +64,14 @@ func (r *Repo) ListBranches() (BranchListResult, error) {
 	format := "%(HEAD)%1f%(refname:short)%1f%(refname)%1f%(symref)%1f%(upstream:short)%1f%(upstream:track)%1f%(objectname:short)%1f%(committerdate:relative)%1f%(contents:subject)"
 	out, err := r.runGit("for-each-ref", "--sort=-committerdate", "--format="+format, "refs/heads", "refs/remotes")
 	if err != nil {
+		// 当仓库中个别分支因历史重写/部分克隆导致 upstream:track 解析失败时，降级跳过 %(upstream:track) 避免整个分支列表崩溃
+		fallbackFormat := "%(HEAD)%1f%(refname:short)%1f%(refname)%1f%(symref)%1f%(upstream:short)%1f%1f%(objectname:short)%1f%(committerdate:relative)%1f%(contents:subject)"
+		if fbOut, fbErr := r.runGit("for-each-ref", "--sort=-committerdate", "--format="+fallbackFormat, "refs/heads", "refs/remotes"); fbErr == nil {
+			out = fbOut
+			err = nil
+		}
+	}
+	if err != nil {
 		return res, fmt.Errorf("获取分支列表失败: %w", err)
 	}
 

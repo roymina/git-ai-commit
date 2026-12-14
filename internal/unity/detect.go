@@ -108,7 +108,7 @@ func Detect(ctx context.Context, repo *gitutil.Repo) Status {
 	driverExe := extractExecutablePath(driverVal)
 	mergetoolExe := extractExecutablePath(mergetoolCmd)
 
-	if hasDriver && driverExe != "" && fileExists(driverExe) {
+	if hasDriver && driverExe != "" && fileExists(driverExe) && strings.Contains(driverVal, "--force") {
 		st.MergeDriverReady = true
 	}
 	if hasMergetool && mergetoolExe != "" && fileExists(mergetoolExe) {
@@ -121,9 +121,11 @@ func Detect(ctx context.Context, repo *gitutil.Repo) Status {
 	// 4. 定位 UnityYAMLMerge 可执行文件
 	locateYAMLMerge(ctx, &st, driverExe, mergetoolExe)
 
-	// 5. 计算总体就绪状态
+	// 5. 计算总体就绪状态（若已配置 merge driver 但存在缺陷如缺少 --force，则不视为就绪）
+	driverBroken := hasDriver && !st.MergeDriverReady
 	st.Ready = st.ForceText &&
 		st.YAMLMergePath != "" &&
+		!driverBroken &&
 		((st.MergeDriverReady && st.GitAttributesReady) || st.MergetoolReady)
 
 	// 6. 组装逐项体检结果
@@ -746,7 +748,9 @@ func buildChecks(st Status, hasDriver bool, driverExe string, hasMergetool bool,
 	// 4. Git merge driver
 	driverDetail := "已绑定有效的 UnityYAMLMerge 合并驱动"
 	if !st.MergeDriverReady {
-		if hasDriver && driverExe != "" {
+		if hasDriver && driverExe != "" && fileExists(driverExe) {
+			driverDetail = "已配置驱动但缺少 --force 参数（Git 合并无后缀临时文件时会报未知扩展名错误），请重新执行一键配置"
+		} else if hasDriver && driverExe != "" {
 			driverDetail = fmt.Sprintf("配置的驱动路径无效或不存在：%s", driverExe)
 		} else {
 			driverDetail = "未配置 merge.unityyamlmerge.driver（Git 拉取/合并时自动触发）"
@@ -794,7 +798,7 @@ func buildManualGuide(st Status) ManualGuide {
 	gitAttr := "*.unity text merge=unityyamlmerge\n*.prefab text merge=unityyamlmerge"
 	gitCfg := fmt.Sprintf(`[merge "unityyamlmerge"]
     name = Unity Smart Merge
-    driver = '%s' merge -h -p --fallback none %%O %%B %%A %%A
+    driver = '%s' merge -h -p --force --fallback none %%O %%B %%A %%A
     recursive = binary
 
 [merge]
